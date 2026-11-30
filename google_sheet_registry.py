@@ -7,6 +7,7 @@ Legacy contracts:
 """
 import logging
 import os
+import time
 
 import requests
 
@@ -29,36 +30,73 @@ def _api_payload(data):
 
 
 def register_customer(user_id, session=None):
-    """Register/update a LINE user. Failures are non-fatal to webhook replies."""
+    """Register/update a LINE user with bounded retries; failures stay non-fatal."""
     if not isinstance(user_id, str) or not user_id.strip():
         return False
 
+    # Prepare configuration once. Missing settings are not transient and should not be retried.
     try:
-        client = session or requests
-        response = client.post(
-            _endpoint(),
-            json=_api_payload({"action": "add", "userId": user_id.strip()}),
-            timeout=5,
-        )
-        response.raise_for_status()
-        payload = response.json()
-        if (
-            not isinstance(payload, dict)
-            or payload.get("status") != "success"
-            or payload.get("verified") is not True
-        ):
-            logger.warning("Google 試算表客戶名單寫入未通過驗證")
+        endpoint = _endpoint()
+        payload_data = _api_payload({"action": "add", "userId": user_id.strip()})
+    except RuntimeError as exc:
+        logger.warning("Google 試算表客戶名單設定錯誤：%s", type(exc).__name__)
+        return False
+
+    client = session or requests
+    max_attempts = 3  # initial attempt + at most 2 retries
+    timeout_seconds = 15
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response = client.post(
+                endpoint,
+                json=payload_data,
+                timeout=timeout_seconds,
+            )
+            response.raise_for_status()
+            payload = response.json()
+
+            if (
+                not isinstance(payload, dict)
+                or payload.get("status") != "success"
+                or payload.get("verified") is not True
+            ):
+                logger.warning("Google 試算表客戶名單寫入未通過驗證")
+                return False
+
+            if payload.get("added") is True:
+                logger.info("Google 試算表客戶名單新增並驗證成功")
+            else:
+                logger.info("Google 試算表客戶 UID 已存在，讀取驗證成功")
+            return True
+
+        except requests.HTTPError as exc:
+            # Retry server-side errors only. Client errors (4xx) will not improve by retrying.
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+            retryable = status_code is not None and status_code >= 500
+            error_type = type(exc).__name__
+        except (requests.Timeout, requests.ConnectionError, ValueError) as exc:
+            retryable = True
+            error_type = type(exc).__name__
+        except requests.RequestException as exc:
+            retryable = False
+            error_type = type(exc).__name__
+
+        if not retryable or attempt >= max_attempts:
+            logger.warning(
+                "Google 試算表客戶名單寫入失敗（嘗試 %d/%d）：%s",
+                attempt, max_attempts, error_type,
+            )
             return False
 
-        if payload.get("added") is True:
-            logger.info("Google 試算表客戶名單新增並驗證成功")
-        else:
-            logger.info("Google 試算表客戶 UID 已存在，讀取驗證成功")
-        return True
-    except (requests.RequestException, RuntimeError, ValueError) as exc:
-        # Never log the endpoint, response body, or LINE User ID.
-        logger.warning("Google 試算表客戶名單寫入失敗：%s", type(exc).__name__)
-        return False
+        delay_seconds = attempt  # 1 second before retry 2; 2 seconds before retry 3
+        logger.warning(
+            "Google 試算表客戶名單請求失敗，%d 秒後重試（下一次 %d/%d）：%s",
+            delay_seconds, attempt + 1, max_attempts, error_type,
+        )
+        time.sleep(delay_seconds)
+
+    return False
 
 
 def get_customer_list_details(session=None):
