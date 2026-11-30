@@ -38,7 +38,7 @@ class GoogleSheetRegistryTests(unittest.TestCase):
 
 
     def test_missing_api_secret_fails_closed(self):
-        with patch.dict("os.environ", {"GOOGLE_SHEET_WEB_APP_URL": "https://example.test/exec", "GOOGLE_SHEET_API_SECRET": "test-secret"}, clear=True):
+        with patch.dict("os.environ", {"GOOGLE_SHEET_WEB_APP_URL": "https://example.test/exec"}, clear=True):
             session = Mock()
             self.assertFalse(register_customer("U-test", session=session))
             session.post.assert_not_called()
