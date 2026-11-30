@@ -19,7 +19,7 @@ class GoogleSheetRegistryTests(unittest.TestCase):
             session.post.assert_not_called()
 
     def test_posts_legacy_add_payload(self):
-        with patch.dict("os.environ", {"GOOGLE_SHEET_WEB_APP_URL": "https://example.test/exec"}):
+        with patch.dict("os.environ", {"GOOGLE_SHEET_WEB_APP_URL": "https://example.test/exec", "GOOGLE_SHEET_API_SECRET": "test-secret"}):
             session = Mock()
             response = Mock(status_code=200)
             response.json.return_value = {
@@ -31,10 +31,17 @@ class GoogleSheetRegistryTests(unittest.TestCase):
             self.assertTrue(register_customer("U-test", session=session))
             session.post.assert_called_once_with(
                 "https://example.test/exec",
-                json={"action": "add", "userId": "U-test"},
+                json={"action": "add", "userId": "U-test", "apiSecret": "test-secret"},
                 timeout=5,
             )
             response.raise_for_status.assert_called_once()
+
+
+    def test_missing_api_secret_fails_closed(self):
+        with patch.dict("os.environ", {"GOOGLE_SHEET_WEB_APP_URL": "https://example.test/exec"}, clear=True):
+            session = Mock()
+            self.assertFalse(register_customer("U-test", session=session))
+            session.post.assert_not_called()
 
     def test_http_error_does_not_raise_to_webhook(self):
         with patch.dict("os.environ", {"GOOGLE_SHEET_WEB_APP_URL": "https://example.test/exec"}):
@@ -55,7 +62,7 @@ class GoogleSheetRegistryTests(unittest.TestCase):
                 ["U1234567890", "Uabcdefghij"],
             )
             session.post.assert_called_once_with(
-                "https://example.test/exec", json={"action": "get"}, timeout=8
+                "https://example.test/exec", json={"action": "get", "apiSecret": "test-secret"}, timeout=8
             )
 
     def test_malformed_recipient_response_fails_closed(self):
