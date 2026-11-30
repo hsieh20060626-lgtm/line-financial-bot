@@ -38,13 +38,13 @@ class GoogleSheetRegistryTests(unittest.TestCase):
 
 
     def test_missing_api_secret_fails_closed(self):
-        with patch.dict("os.environ", {"GOOGLE_SHEET_WEB_APP_URL": "https://example.test/exec"}, clear=True):
+        with patch.dict("os.environ", {"GOOGLE_SHEET_WEB_APP_URL": "https://example.test/exec", "GOOGLE_SHEET_API_SECRET": "test-secret"}, clear=True):
             session = Mock()
             self.assertFalse(register_customer("U-test", session=session))
             session.post.assert_not_called()
 
     def test_http_error_does_not_raise_to_webhook(self):
-        with patch.dict("os.environ", {"GOOGLE_SHEET_WEB_APP_URL": "https://example.test/exec"}):
+        with patch.dict("os.environ", {"GOOGLE_SHEET_WEB_APP_URL": "https://example.test/exec", "GOOGLE_SHEET_API_SECRET": "test-secret"}):
             session = Mock()
             response = Mock()
             response.raise_for_status.side_effect = requests.HTTPError()
@@ -52,7 +52,7 @@ class GoogleSheetRegistryTests(unittest.TestCase):
             self.assertFalse(register_customer("U-test", session=session))
 
     def test_reads_and_deduplicates_existing_user_ids(self):
-        with patch.dict("os.environ", {"GOOGLE_SHEET_WEB_APP_URL": "https://example.test/exec"}):
+        with patch.dict("os.environ", {"GOOGLE_SHEET_WEB_APP_URL": "https://example.test/exec", "GOOGLE_SHEET_API_SECRET": "test-secret"}):
             session = Mock()
             response = Mock()
             response.json.return_value = {"userIds": ["U1234567890", "U1234567890", "bad", "", "Uabcdefghij"]}
@@ -66,7 +66,7 @@ class GoogleSheetRegistryTests(unittest.TestCase):
             )
 
     def test_malformed_recipient_response_fails_closed(self):
-        with patch.dict("os.environ", {"GOOGLE_SHEET_WEB_APP_URL": "https://example.test/exec"}):
+        with patch.dict("os.environ", {"GOOGLE_SHEET_WEB_APP_URL": "https://example.test/exec", "GOOGLE_SHEET_API_SECRET": "test-secret"}):
             session = Mock()
             response = Mock()
             response.json.return_value = {"users": ["U1234567890"]}
@@ -75,7 +75,7 @@ class GoogleSheetRegistryTests(unittest.TestCase):
                 get_customer_ids(session=session)
 
     def test_read_http_error_fails_closed(self):
-        with patch.dict("os.environ", {"GOOGLE_SHEET_WEB_APP_URL": "https://example.test/exec"}):
+        with patch.dict("os.environ", {"GOOGLE_SHEET_WEB_APP_URL": "https://example.test/exec", "GOOGLE_SHEET_API_SECRET": "test-secret"}):
             session = Mock()
             response = Mock()
             response.raise_for_status.side_effect = requests.HTTPError()
