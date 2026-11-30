@@ -20,6 +20,14 @@ def _endpoint():
     return endpoint
 
 
+def _api_payload(data):
+    """Attach the shared Apps Script API secret; fail closed if it is missing."""
+    secret = os.getenv("GOOGLE_SHEET_API_SECRET", "").strip()
+    if not secret:
+        raise RuntimeError("GOOGLE_SHEET_API_SECRET 未設定，已阻止試算表請求")
+    return {**data, "apiSecret": secret}
+
+
 def register_customer(user_id, session=None):
     """Register/update a LINE user. Failures are non-fatal to webhook replies."""
     if not isinstance(user_id, str) or not user_id.strip():
@@ -29,7 +37,7 @@ def register_customer(user_id, session=None):
         client = session or requests
         response = client.post(
             _endpoint(),
-            json={"action": "add", "userId": user_id.strip()},
+            json=_api_payload({"action": "add", "userId": user_id.strip()}),
             timeout=5,
         )
         response.raise_for_status()
@@ -57,7 +65,7 @@ def get_customer_list_details(session=None):
     """Return valid unique UIDs and safe list statistics for broadcast auditing."""
     client = session or requests
     try:
-        response = client.post(_endpoint(), json={"action": "get"}, timeout=8)
+        response = client.post(_endpoint(), json=_api_payload({"action": "get"}), timeout=8)
         response.raise_for_status()
         payload = response.json()
     except (requests.RequestException, RuntimeError, ValueError) as exc:
@@ -117,12 +125,12 @@ def claim_announcement(event_id, user_id, announcement_text, session=None):
     try:
         response = client.post(
             _endpoint(),
-            json={
+            json=_api_payload({
                 "action": "claim_announcement",
                 "eventId": event_id,
                 "announcementKey": announcement_key,
                 "userId": user_id,
-            },
+            }),
             timeout=8,
         )
         response.raise_for_status()
