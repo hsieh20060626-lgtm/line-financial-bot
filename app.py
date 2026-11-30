@@ -62,7 +62,7 @@ CRON_SECRET = os.getenv("CRON_SECRET", "")
 # 管理員 LINE User ID：只允許此帳號透過 LINE 指令發送公告
 ADMIN_USER_ID = os.getenv("ADMIN_USER_ID", "").strip()
 
-// 客戶回饋輸入狀態（僅暫存等待中的輸入；正式回饋會持久化到 Google 試算表）。
+# 客戶回饋輸入狀態（僅暫存等待中的輸入；正式回饋會持久化到 Google 試算表）。
 _feedback_pending = {}
 _feedback_pending_lock = threading.Lock()
 _FEEDBACK_PENDING_TTL = 10 * 60
