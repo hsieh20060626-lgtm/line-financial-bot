@@ -1625,30 +1625,81 @@ def handle_command(text, user_id=None):
                 _feedback_pending.pop(user_id, None)
         return "已取消本次回饋。", default_quick
 
-    admin_feedback_match = re.fullmatch(r"回饋(評估|完成|不採用)\s+(FB-[A-Za-z0-9-]+)", text)
-    if command in ("回饋列表", "回饋全部") or admin_feedback_match:
+    admin_feedback_action = re.fullmatch(
+        r"回饋(處理|評估|完成|不採用)\s+(FB-[A-Za-z0-9-]+)", text
+    )
+    feedback_list_commands = {
+        "回饋列表": None, "回饋全部": None, "回饋待處理": "待處理",
+        "回饋評估中": "評估中", "回饋已完成": "已完成", "回饋不採用": "不採用",
+    }
+    if command in feedback_list_commands or admin_feedback_action:
         if not ADMIN_USER_ID or not user_id or not hmac.compare_digest(user_id, ADMIN_USER_ID):
             return "此指令僅限管理員使用。", default_quick
         try:
             from google_sheet_registry import list_feedback, update_feedback
-            if command in ("回饋列表", "回饋全部"):
-                records = list_feedback(20 if command == "回饋列表" else 100)
+
+            def feedback_menu(records=None):
+                items = [
+                    ("待處理", "回饋待處理"), ("評估中", "回饋評估中"),
+                    ("已完成", "回饋已完成"), ("不採用", "回饋不採用"),
+                    ("全部", "回饋全部"),
+                ]
+                for record in (records or [])[:8]:
+                    fid = str(record.get("feedbackId", "")).strip()
+                    if fid.startswith("FB-"):
+                        items.append((f"處理 {fid}", f"回饋處理 {fid}"))
+                return build_quick(items[:13])
+
+            if command in feedback_list_commands:
+                records = list_feedback(100)
+                wanted_status = feedback_list_commands[command]
+                if wanted_status:
+                    records = [item for item in records if item.get("status", "待處理") == wanted_status]
+                elif command == "回饋列表":
+                    records = records[:20]
                 if not records:
-                    return "目前沒有客戶回饋紀錄。", default_quick
+                    return "目前沒有符合條件的客戶回饋。\n可點選下方按鈕切換回饋狀態。", feedback_menu()
                 lines = ["📝 客戶回饋清單（最新在前）"]
-                for item in records:
+                shown = records[:12]
+                for item in shown:
                     lines.append(
                         f"\n{item.get('feedbackId', '')}｜{item.get('status', '待處理')}｜{item.get('createdAt', '')}\n"
                         f"分類：{item.get('category', '一般建議')}\n"
                         f"內容：{item.get('content', '')}\n"
                         f"備註：{item.get('adminNote', '') or '無'}"
                     )
-                output = "\n".join(lines)
-                return output[:4900], default_quick
+                if len(records) > len(shown):
+                    lines.append(f"\n目前顯示前 {len(shown)} 筆，共 {len(records)} 筆；可用下方狀態按鈕篩選。")
+                return "\n".join(lines)[:4900], feedback_menu(shown)
+
+            feedback_id = admin_feedback_action.group(2)
+            action = admin_feedback_action.group(1)
+            records = list_feedback(100)
+            if action == "處理":
+                item = next((row for row in records if row.get("feedbackId") == feedback_id), None)
+                if not item:
+                    return f"找不到回饋編號 {feedback_id}。", feedback_menu()
+                detail = (
+                    f"📝 回饋處理：{feedback_id}\n"
+                    f"目前狀態：{item.get('status', '待處理')}\n"
+                    f"提交時間：{item.get('createdAt', '')}\n"
+                    f"分類：{item.get('category', '一般建議')}\n"
+                    f"內容：{item.get('content', '')}\n"
+                    f"備註：{item.get('adminNote', '') or '無'}\n\n"
+                    "請直接點選要執行的狀態："
+                )
+                actions = [
+                    ("設為評估中", f"回饋評估 {feedback_id}"),
+                    ("標記已完成", f"回饋完成 {feedback_id}"),
+                    ("標記不採用", f"回饋不採用 {feedback_id}"),
+                    ("返回回饋列表", "回饋列表"),
+                ]
+                return detail[:4900], build_quick(actions)
 
             status_map = {"評估": "評估中", "完成": "已完成", "不採用": "不採用"}
-            update_feedback(admin_feedback_match.group(2), status_map[admin_feedback_match.group(1)])
-            return f"已更新 {admin_feedback_match.group(2)}：{status_map[admin_feedback_match.group(1)]}。", default_quick
+            new_status = status_map[action]
+            update_feedback(feedback_id, new_status)
+            return f"✅ 已更新 {feedback_id}：{new_status}。", feedback_menu()
         except Exception as exc:
             logger.exception("管理員回饋操作失敗")
             return f"回饋操作失敗：{type(exc).__name__}，請檢查 Render Logs。", default_quick
