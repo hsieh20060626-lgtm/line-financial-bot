@@ -12,6 +12,15 @@ function doPost(e) {
   try {
     const body = JSON.parse((e && e.postData && e.postData.contents) || "{}");
     const action = String(body.action || "");
+
+    // 驗證 Python 傳來的 API Secret；未設定或不符時一律拒絕。
+    const expected = PropertiesService
+      .getScriptProperties()
+      .getProperty("GOOGLE_SHEET_API_SECRET");
+    if (!expected || body.apiSecret !== expected) {
+      throw new Error("未授權的請求");
+    }
+
     const ss = SpreadsheetApp.getActiveSpreadsheet();
 
     if (action === "add") {
