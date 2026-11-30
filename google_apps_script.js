@@ -73,6 +73,76 @@ function doPost(e) {
       return jsonResponse({status: "success", userIds: userIds});
     }
 
+
+    if (action === "add_feedback") {
+      const userId = String(body.userId || "").trim();
+      const content = String(body.content || "").trim();
+      const category = String(body.category || "一般建議").trim().slice(0, 40);
+      if (!/^U[A-Za-z0-9]{9,}$/.test(userId)) throw new Error("LINE UID 格式不正確");
+      if (!content || content.length > 2000) throw new Error("回饋內容需介於 1 至 2000 字");
+      const lock = LockService.getScriptLock();
+      lock.waitLock(10000);
+      try {
+        let sheet = ss.getSheetByName("客戶回饋");
+        if (!sheet) {
+          sheet = ss.insertSheet("客戶回饋");
+          sheet.appendRow(["回饋編號", "提交時間", "LINE UID", "回饋內容", "分類", "狀態", "管理員備註"]);
+        }
+        if (sheet.getLastRow() === 0) {
+          sheet.appendRow(["回饋編號", "提交時間", "LINE UID", "回饋內容", "分類", "狀態", "管理員備註"]);
+        }
+        const now = new Date();
+        const stamp = Utilities.formatDate(now, Session.getScriptTimeZone(), "yyyyMMddHHmmss");
+        const feedbackId = "FB-" + stamp + "-" + Utilities.getUuid().replace(/-/g, "").slice(0, 6).toUpperCase();
+        sheet.appendRow([feedbackId, now, userId, content, category, "待處理", ""]);
+        SpreadsheetApp.flush();
+        return jsonResponse({status: "success", feedbackId: feedbackId, createdAt: now.toISOString()});
+      } finally {
+        lock.releaseLock();
+      }
+    }
+
+    if (action === "list_feedback") {
+      const sheet = ss.getSheetByName("客戶回饋");
+      if (!sheet || sheet.getLastRow() < 2) {
+        return jsonResponse({status: "success", feedbacks: []});
+      }
+      const limit = Math.max(1, Math.min(Number(body.limit) || 20, 100));
+      const lastRow = sheet.getLastRow();
+      const startRow = Math.max(2, lastRow - limit + 1);
+      const rows = sheet.getRange(startRow, 1, lastRow - startRow + 1, 7).getDisplayValues();
+      const feedbacks = rows.reverse().map(row => ({
+        feedbackId: row[0], createdAt: row[1], userId: row[2],
+        content: row[3], category: row[4], status: row[5], adminNote: row[6]
+      }));
+      return jsonResponse({status: "success", feedbacks: feedbacks});
+    }
+
+    if (action === "update_feedback") {
+      const feedbackId = String(body.feedbackId || "").trim();
+      const status = String(body.status || "").trim();
+      const adminNote = String(body.adminNote || "").trim().slice(0, 500);
+      const allowed = ["待處理", "評估中", "已完成", "不採用"];
+      if (!/^FB-[A-Za-z0-9-]{10,40}$/.test(feedbackId) || !allowed.includes(status)) {
+        throw new Error("回饋編號或狀態不正確");
+      }
+      const lock = LockService.getScriptLock();
+      lock.waitLock(10000);
+      try {
+        const sheet = ss.getSheetByName("客戶回饋");
+        if (!sheet || sheet.getLastRow() < 2) throw new Error("找不到回饋紀錄");
+        const ids = sheet.getRange(2, 1, sheet.getLastRow() - 1, 1).getDisplayValues().flat();
+        const index = ids.findIndex(value => String(value).trim() === feedbackId);
+        if (index < 0) throw new Error("找不到回饋編號");
+        const row = index + 2;
+        sheet.getRange(row, 6, 1, 2).setValues([[status, adminNote]]);
+        SpreadsheetApp.flush();
+        return jsonResponse({status: "success", updated: true, feedbackId: feedbackId});
+      } finally {
+        lock.releaseLock();
+      }
+    }
+
     if (action === "claim_announcement") {
       const eventId = String(body.eventId || "").trim();
       const announcementKey = String(body.announcementKey || "").trim();
