@@ -62,6 +62,12 @@ CRON_SECRET = os.getenv("CRON_SECRET", "")
 # 管理員 LINE User ID：只允許此帳號透過 LINE 指令發送公告
 ADMIN_USER_ID = os.getenv("ADMIN_USER_ID", "").strip()
 
+// 客戶回饋輸入狀態（僅暫存等待中的輸入；正式回饋會持久化到 Google 試算表）。
+_feedback_pending = {}
+_feedback_pending_lock = threading.Lock()
+_FEEDBACK_PENDING_TTL = 10 * 60
+
+
 configuration = Configuration(access_token=LINE_CHANNEL_ACCESS_TOKEN)
 handler = WebhookHandler(LINE_CHANNEL_SECRET)
 
@@ -784,6 +790,10 @@ def help_text():
 2. 個股指令支援中文名稱，例如 籌碼 聯發科、本益比 台積電。
 3. 查詢個股資訊時，指令與標的之間記得加空格。
 3. 不知道怎麼使用時，輸入 功能說明 即可查看本指南。
+
+📝 9. 客戶回饋
+・輸入「回饋」後，依提示輸入建議內容。
+・輸入「取消回饋」可取消。
 
 📊 川投顧｜讓金融資訊查詢更簡單。
 
@@ -1600,6 +1610,70 @@ def handle_command(text, user_id=None):
         return "請輸入指令，輸入「選單」查看完整功能。", default_quick
 
     command = text.lower()
+
+    # 客戶回饋：先輸入「回饋」，再輸入內容；管理指令只允許管理員使用。
+    if command in ("回饋", "意見回饋", "feedback"):
+        if not user_id:
+            return "目前無法識別你的 LINE 帳號，請稍後再試。", default_quick
+        with _feedback_pending_lock:
+            _feedback_pending[user_id] = time.time()
+        return "📝 請直接輸入你想提供的建議或遇到的問題（最多 2000 字）。\n輸入「取消回饋」可取消。", default_quick
+
+    if command in ("取消回饋", "取消feedback"):
+        if user_id:
+            with _feedback_pending_lock:
+                _feedback_pending.pop(user_id, None)
+        return "已取消本次回饋。", default_quick
+
+    admin_feedback_match = re.fullmatch(r"回饋(評估|完成|不採用)\\s+(FB-[A-Za-z0-9-]+)", text)
+    if command in ("回饋列表", "回饋全部") or admin_feedback_match:
+        if not ADMIN_USER_ID or not user_id or not hmac.compare_digest(user_id, ADMIN_USER_ID):
+            return "此指令僅限管理員使用。", default_quick
+        try:
+            from google_sheet_registry import list_feedback, update_feedback
+            if command in ("回饋列表", "回饋全部"):
+                records = list_feedback(20 if command == "回饋列表" else 100)
+                if not records:
+                    return "目前沒有客戶回饋紀錄。", default_quick
+                lines = ["📝 客戶回饋清單（最新在前）"]
+                for item in records:
+                    lines.append(
+                        f"\\n{item.get('feedbackId', '')}｜{item.get('status', '待處理')}｜{item.get('createdAt', '')}\\n"
+                        f"分類：{item.get('category', '一般建議')}\\n"
+                        f"內容：{item.get('content', '')}\\n"
+                        f"備註：{item.get('adminNote', '') or '無'}"
+                    )
+                output = "\\n".join(lines)
+                return output[:4900], default_quick
+
+            status_map = {"評估": "評估中", "完成": "已完成", "不採用": "不採用"}
+            update_feedback(admin_feedback_match.group(2), status_map[admin_feedback_match.group(1)])
+            return f"已更新 {admin_feedback_match.group(2)}：{status_map[admin_feedback_match.group(1)]}。", default_quick
+        except Exception as exc:
+            logger.exception("管理員回饋操作失敗")
+            return f"回饋操作失敗：{type(exc).__name__}，請檢查 Render Logs。", default_quick
+
+    # 若使用者正在提交回饋，下一則文字會作為回饋內容。
+    if user_id:
+        with _feedback_pending_lock:
+            pending_at = _feedback_pending.get(user_id)
+            if pending_at and time.time() - pending_at > _FEEDBACK_PENDING_TTL:
+                _feedback_pending.pop(user_id, None)
+                pending_at = None
+            if pending_at:
+                _feedback_pending.pop(user_id, None)
+        if pending_at:
+            if len(text) > 2000:
+                with _feedback_pending_lock:
+                    _feedback_pending[user_id] = time.time()
+                return "回饋內容超過 2000 字，請縮短後重新輸入，或輸入「取消回饋」。", default_quick
+            try:
+                from google_sheet_registry import add_feedback
+                result = add_feedback(user_id, text)
+                return f"✅ 回饋已收到！\\n回饋編號：{result['feedbackId']}\\n感謝你協助改善川投顧。", default_quick
+            except Exception as exc:
+                logger.exception("客戶回饋儲存失敗")
+                return f"回饋儲存失敗：{type(exc).__name__}。請稍後重新輸入「回饋」。", default_quick
 
     # 管理員公告：僅允許 ADMIN_USER_ID 發送，指令格式「公告確認 內容」
     if text.startswith("公告確認 "):
