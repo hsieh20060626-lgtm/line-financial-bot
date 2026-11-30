@@ -143,3 +143,77 @@ def claim_announcement(event_id, user_id, announcement_text, session=None):
     if not isinstance(payload, dict) or payload.get("status") != "success":
         raise RuntimeError("公告防重複紀錄服務回傳格式錯誤")
     return payload.get("claimed") is True
+
+
+def add_feedback(user_id, content, category="一般建議", session=None):
+    """Store a customer feedback item in the bound Google spreadsheet."""
+    if not isinstance(user_id, str) or not user_id.startswith("U"):
+        raise ValueError("LINE UID 格式不正確")
+    content = str(content or "").strip()
+    if not content or len(content) > 2000:
+        raise ValueError("回饋內容需介於 1 至 2000 字")
+    client = session or requests
+    try:
+        response = client.post(
+            _endpoint(),
+            json=_api_payload({
+                "action": "add_feedback",
+                "userId": user_id,
+                "content": content,
+                "category": str(category or "一般建議")[:40],
+            }),
+            timeout=8,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.RequestException, RuntimeError, ValueError) as exc:
+        raise RuntimeError(f"回饋儲存失敗：{type(exc).__name__}") from None
+    if not isinstance(payload, dict) or payload.get("status") != "success" or not payload.get("feedbackId"):
+        raise RuntimeError("回饋儲存服務回傳格式錯誤")
+    return payload
+
+
+def list_feedback(limit=20, session=None):
+    """List recent feedback records. Caller must enforce administrator authorization."""
+    client = session or requests
+    try:
+        response = client.post(
+            _endpoint(),
+            json=_api_payload({"action": "list_feedback", "limit": max(1, min(int(limit), 100))}),
+            timeout=8,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.RequestException, RuntimeError, ValueError) as exc:
+        raise RuntimeError(f"回饋清單讀取失敗：{type(exc).__name__}") from None
+    if not isinstance(payload, dict) or payload.get("status") != "success" or not isinstance(payload.get("feedbacks"), list):
+        raise RuntimeError("回饋清單服務回傳格式錯誤")
+    return payload["feedbacks"]
+
+
+def update_feedback(feedback_id, status, note="", session=None):
+    """Update a feedback status and optional administrator note."""
+    allowed = {"待處理", "評估中", "已完成", "不採用"}
+    feedback_id = str(feedback_id or "").strip()
+    status = str(status or "").strip()
+    if not feedback_id.startswith("FB-") or status not in allowed:
+        raise ValueError("回饋編號或狀態不正確")
+    client = session or requests
+    try:
+        response = client.post(
+            _endpoint(),
+            json=_api_payload({
+                "action": "update_feedback",
+                "feedbackId": feedback_id,
+                "status": status,
+                "adminNote": str(note or "")[:500],
+            }),
+            timeout=8,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.RequestException, RuntimeError, ValueError) as exc:
+        raise RuntimeError(f"回饋狀態更新失敗：{type(exc).__name__}") from None
+    if not isinstance(payload, dict) or payload.get("status") != "success" or payload.get("updated") is not True:
+        raise RuntimeError("找不到回饋編號，或更新服務回傳格式錯誤")
+    return payload
