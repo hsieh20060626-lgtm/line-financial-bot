@@ -1625,7 +1625,7 @@ def handle_command(text, user_id=None):
                 _feedback_pending.pop(user_id, None)
         return "已取消本次回饋。", default_quick
 
-    admin_feedback_match = re.fullmatch(r"回饋(評估|完成|不採用)\\s+(FB-[A-Za-z0-9-]+)", text)
+    admin_feedback_match = re.fullmatch(r"回饋(評估|完成|不採用)\s+(FB-[A-Za-z0-9-]+)", text)
     if command in ("回饋列表", "回饋全部") or admin_feedback_match:
         if not ADMIN_USER_ID or not user_id or not hmac.compare_digest(user_id, ADMIN_USER_ID):
             return "此指令僅限管理員使用。", default_quick
@@ -1638,12 +1638,12 @@ def handle_command(text, user_id=None):
                 lines = ["📝 客戶回饋清單（最新在前）"]
                 for item in records:
                     lines.append(
-                        f"\\n{item.get('feedbackId', '')}｜{item.get('status', '待處理')}｜{item.get('createdAt', '')}\\n"
-                        f"分類：{item.get('category', '一般建議')}\\n"
-                        f"內容：{item.get('content', '')}\\n"
+                        f"\n{item.get('feedbackId', '')}｜{item.get('status', '待處理')}｜{item.get('createdAt', '')}\n"
+                        f"分類：{item.get('category', '一般建議')}\n"
+                        f"內容：{item.get('content', '')}\n"
                         f"備註：{item.get('adminNote', '') or '無'}"
                     )
-                output = "\\n".join(lines)
+                output = "\n".join(lines)
                 return output[:4900], default_quick
 
             status_map = {"評估": "評估中", "完成": "已完成", "不採用": "不採用"}
@@ -1670,7 +1670,7 @@ def handle_command(text, user_id=None):
             try:
                 from google_sheet_registry import add_feedback
                 result = add_feedback(user_id, text)
-                return f"✅ 回饋已收到！\\n回饋編號：{result['feedbackId']}\\n感謝你協助改善川投顧。", default_quick
+                return f"✅ 回饋已收到！\n回饋編號：{result['feedbackId']}\n感謝你協助改善川投顧。", default_quick
             except Exception as exc:
                 logger.exception("客戶回饋儲存失敗")
                 return f"回饋儲存失敗：{type(exc).__name__}。請稍後重新輸入「回饋」。", default_quick
