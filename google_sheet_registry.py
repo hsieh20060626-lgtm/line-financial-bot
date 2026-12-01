@@ -64,6 +64,9 @@ def register_customer(user_id, session=None):
                 logger.warning("Google 試算表客戶名單寫入未通過驗證")
                 return False
 
+            if payload.get("blocked") is True:
+                logger.info("停用客戶再次傳訊，未重新加入客戶名單")
+                return False
             if payload.get("added") is True:
                 logger.info("Google 試算表客戶名單新增並驗證成功")
             else:
