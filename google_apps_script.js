@@ -31,6 +31,13 @@ function doPost(e) {
       const lock = LockService.getScriptLock();
       lock.waitLock(10000);
       try {
+        const blockedSheet = ss.getSheetByName("客戶封鎖名單");
+        if (blockedSheet && blockedSheet.getLastRow() > 1) {
+          const blockedIds = blockedSheet.getRange(2, 1, blockedSheet.getLastRow() - 1, 1).getDisplayValues().flat();
+          if (blockedIds.some(value => String(value).trim() === userId)) {
+            return jsonResponse({status: "success", action: "add", blocked: true, verified: true});
+          }
+        }
         const sheet = ss.getSheetByName("工作表1");
         if (!sheet) throw new Error("找不到工作表1");
         const lastRow = sheet.getLastRow();
@@ -62,9 +69,15 @@ function doPost(e) {
       const values = lastRow > 0
         ? sheet.getRange(1, 1, lastRow, 1).getDisplayValues().flat()
         : [];
+      const blockedSheet = ss.getSheetByName("客戶封鎖名單");
+      const blockedIds = blockedSheet && blockedSheet.getLastRow() > 1
+        ? blockedSheet.getRange(2, 1, blockedSheet.getLastRow() - 1, 1).getDisplayValues().flat().map(v => String(v).trim())
+        : [];
+      const blockedSet = new Set(blockedIds);
       const seen = {};
       const userIds = values.map(v => String(v).trim())
         .filter(v => /^U[A-Za-z0-9]{9,}$/.test(v))
+        .filter(v => !blockedSet.has(v))
         .filter(v => {
           if (seen[v]) return false;
           seen[v] = true;
@@ -73,6 +86,86 @@ function doPost(e) {
       return jsonResponse({status: "success", userIds: userIds});
     }
 
+
+    if (action === "list_customers") {
+      const customerSheet = ss.getSheetByName("工作表1");
+      if (!customerSheet) throw new Error("找不到工作表1");
+      const raw = customerSheet.getLastRow() > 0
+        ? customerSheet.getRange(1, 1, customerSheet.getLastRow(), 1).getDisplayValues().flat()
+        : [];
+      const blockedSheet = ss.getSheetByName("客戶封鎖名單");
+      const blockedRaw = blockedSheet && blockedSheet.getLastRow() > 1
+        ? blockedSheet.getRange(2, 1, blockedSheet.getLastRow() - 1, 1).getDisplayValues().flat()
+        : [];
+      const unique = values => [...new Set(values.map(v => String(v).trim()).filter(v => /^U[A-Za-z0-9]{9,}$/.test(v)))];
+      const blockedCustomers = unique(blockedRaw);
+      const blockedSet = new Set(blockedCustomers);
+      const customers = unique(raw).filter(uid => !blockedSet.has(uid));
+      return jsonResponse({status: "success", customers: customers, blockedCustomers: blockedCustomers});
+    }
+
+    if (action === "delete_customer") {
+      const userId = String(body.userId || "").trim();
+      if (!/^U[A-Za-z0-9]{9,}$/.test(userId)) throw new Error("LINE UID 格式不正確");
+      const lock = LockService.getScriptLock();
+      lock.waitLock(10000);
+      try {
+        const sheet = ss.getSheetByName("工作表1");
+        if (!sheet) throw new Error("找不到工作表1");
+        let blockedSheet = ss.getSheetByName("客戶封鎖名單");
+        if (!blockedSheet) {
+          blockedSheet = ss.insertSheet("客戶封鎖名單");
+          blockedSheet.appendRow(["LINE UID", "停用時間"]);
+        }
+        const blockedIds = blockedSheet.getLastRow() > 1
+          ? blockedSheet.getRange(2, 1, blockedSheet.getLastRow() - 1, 1).getDisplayValues().flat()
+          : [];
+        if (!blockedIds.some(value => String(value).trim() === userId)) blockedSheet.appendRow([userId, new Date()]);
+        const lastRow = sheet.getLastRow();
+        if (lastRow > 0) {
+          const ids = sheet.getRange(1, 1, lastRow, 1).getDisplayValues().flat();
+          for (let i = ids.length - 1; i >= 0; i--) {
+            if (String(ids[i]).trim() === userId) sheet.deleteRow(i + 1);
+          }
+        }
+        SpreadsheetApp.flush();
+        const verifyLast = sheet.getLastRow();
+        const verifyIds = verifyLast > 0 ? sheet.getRange(1, 1, verifyLast, 1).getDisplayValues().flat() : [];
+        const verifyBlocked = blockedSheet.getLastRow() > 1 ? blockedSheet.getRange(2, 1, blockedSheet.getLastRow() - 1, 1).getDisplayValues().flat() : [];
+        const deleted = !verifyIds.some(v => String(v).trim() === userId) && verifyBlocked.some(v => String(v).trim() === userId);
+        if (!deleted) throw new Error("停用後驗證失敗");
+        return jsonResponse({status: "success", deleted: true});
+      } finally { lock.releaseLock(); }
+    }
+
+    if (action === "restore_customer") {
+      const userId = String(body.userId || "").trim();
+      if (!/^U[A-Za-z0-9]{9,}$/.test(userId)) throw new Error("LINE UID 格式不正確");
+      const lock = LockService.getScriptLock();
+      lock.waitLock(10000);
+      try {
+        const sheet = ss.getSheetByName("工作表1");
+        if (!sheet) throw new Error("找不到工作表1");
+        const blockedSheet = ss.getSheetByName("客戶封鎖名單");
+        if (blockedSheet && blockedSheet.getLastRow() > 1) {
+          const ids = blockedSheet.getRange(2, 1, blockedSheet.getLastRow() - 1, 1).getDisplayValues().flat();
+          for (let i = ids.length - 1; i >= 0; i--) {
+            if (String(ids[i]).trim() === userId) blockedSheet.deleteRow(i + 2);
+          }
+        }
+        const lastRow = sheet.getLastRow();
+        const ids = lastRow > 0 ? sheet.getRange(1, 1, lastRow, 1).getDisplayValues().flat() : [];
+        if (!ids.some(value => String(value).trim() === userId)) sheet.appendRow([userId]);
+        SpreadsheetApp.flush();
+        const verifyLast = sheet.getLastRow();
+        const verifyIds = verifyLast > 0 ? sheet.getRange(1, 1, verifyLast, 1).getDisplayValues().flat() : [];
+        const stillBlocked = blockedSheet && blockedSheet.getLastRow() > 1
+          ? blockedSheet.getRange(2, 1, blockedSheet.getLastRow() - 1, 1).getDisplayValues().flat().some(v => String(v).trim() === userId)
+          : false;
+        if (!verifyIds.some(v => String(v).trim() === userId) || stillBlocked) throw new Error("恢復後驗證失敗");
+        return jsonResponse({status: "success", restored: true});
+      } finally { lock.releaseLock(); }
+    }
 
     if (action === "add_feedback") {
       const userId = String(body.userId || "").trim();
