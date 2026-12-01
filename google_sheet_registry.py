@@ -172,6 +172,14 @@ def list_customers(session=None):
     }
 
 
+def is_customer_blocked(user_id, session=None):
+    """Check the persistent block list. Raises on lookup failure so callers can fail closed."""
+    if not isinstance(user_id, str) or not user_id.startswith("U") or len(user_id) < 10:
+        raise ValueError("LINE UID 格式不正確")
+    data = list_customers(session=session)
+    return user_id.strip() in set(data["blocked_customers"])
+
+
 def _customer_admin_action(action, user_id, session=None):
     if not isinstance(user_id, str) or not user_id.startswith("U") or len(user_id) < 10:
         raise ValueError("LINE UID 格式不正確")
