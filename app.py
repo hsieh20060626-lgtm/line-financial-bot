@@ -719,6 +719,16 @@ def build_history_chart_url(hist):
             labels.append(str(timestamp)[:10])
         values.append(round(float(row["Close"]), 2))
 
+    # 以完整查詢區間的實際股價計算 Y 軸範圍，避免 Chart.js 自動刻度出現負數。
+    # 股票價格不會低於 0；短區間仍保留適度上下留白，不強制所有圖表從 0 起跳。
+    all_prices = [float(value) for value in points["Close"].dropna()]
+    price_min = min(all_prices)
+    price_max = max(all_prices)
+    price_range = price_max - price_min
+    y_padding = price_range * 0.08 if price_range > 0 else max(abs(price_max) * 0.08, 1)
+    y_min = max(0, price_min - y_padding)
+    y_max = price_max + y_padding
+
     chart_config = {
         "type": "line",
         "data": {
@@ -751,8 +761,8 @@ def build_history_chart_url(hist):
                     },
                 },
                 "y": {
-                    "beginAtZero": False,
-                    "grace": "8%",
+                    "min": y_min,
+                    "max": y_max,
                     "ticks": {
                         "font": {"size": 23},
                         "color": "#374151",
