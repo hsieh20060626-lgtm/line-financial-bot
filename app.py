@@ -701,6 +701,13 @@ def build_history_chart_url(hist, series_label="收盤價"):
     if points.empty:
         return None
 
+    # 超過五年的長區間改用「年/月」標籤，避免只顯示月/日而看不出年份。
+    try:
+        span_days = (points.index[-1] - points.index[0]).days
+    except (AttributeError, TypeError):
+        span_days = 0
+    use_year_month = span_days >= 365 * 5
+
     # 控制圖片網址長度；長區間均勻抽樣，保留整段走勢輪廓。
     max_points = 24
     if len(points) > max_points:
@@ -714,7 +721,7 @@ def build_history_chart_url(hist, series_label="收盤價"):
     values = []
     for timestamp, row in points.iterrows():
         try:
-            labels.append(timestamp.strftime("%m/%d"))
+            labels.append(timestamp.strftime("%Y/%m" if use_year_month else "%m/%d"))
         except AttributeError:
             labels.append(str(timestamp)[:10])
         values.append(round(float(row["Close"]), 2))
