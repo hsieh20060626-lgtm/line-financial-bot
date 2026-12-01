@@ -1755,6 +1755,65 @@ def handle_command(text, user_id=None):
 
     command = text.lower()
 
+    # 管理員客戶管理：所有操作均再次驗證管理員身分。
+    customer_page = re.fullmatch(r"客戶管理(?:\\s+(\\d+))?", text)
+    customer_blocked_page = re.fullmatch(r"停用名單(?:\\s+(\\d+))?", text)
+    customer_disable = re.fullmatch(r"客戶停用確認\\s+(U[A-Za-z0-9]{9,})", text)
+    customer_restore = re.fullmatch(r"客戶恢復確認\\s+(U[A-Za-z0-9]{9,})", text)
+    customer_delete_confirm = re.fullmatch(r"確認停用客戶\\s+(U[A-Za-z0-9]{9,})", text)
+    customer_restore_confirm = re.fullmatch(r"確認恢復客戶\\s+(U[A-Za-z0-9]{9,})", text)
+    if (customer_page or customer_blocked_page or customer_disable or customer_restore
+            or customer_delete_confirm or customer_restore_confirm):
+        if not ADMIN_USER_ID or not user_id or not hmac.compare_digest(user_id, ADMIN_USER_ID):
+            return "此指令僅限管理員使用。", default_quick
+        try:
+            from google_sheet_registry import list_customers, delete_customer, restore_customer
+            if customer_disable:
+                uid = customer_disable.group(1)
+                return (f"⚠️ 確認停用客戶？\\nUID：{uid}\\n停用後會從有效名單及公告推播移除，且不會因再次傳訊而自動恢復。",
+                        build_quick([("確認停用", f"確認停用客戶 {uid}"), ("取消", "客戶管理")]))
+            if customer_restore:
+                uid = customer_restore.group(1)
+                return (f"確認恢復這位客戶？\\nUID：{uid}\\n恢復後會重新加入有效名單及公告推播。",
+                        build_quick([("確認恢復", f"確認恢復客戶 {uid}"), ("取消", "停用名單")]))
+            if customer_delete_confirm:
+                delete_customer(customer_delete_confirm.group(1))
+                return "✅ 客戶已停用，已從有效客戶及公告推播名單移除。", build_quick([
+                    ("客戶名單", "客戶管理"), ("停用名單", "停用名單")])
+            if customer_restore_confirm:
+                restore_customer(customer_restore_confirm.group(1))
+                return "✅ 客戶已恢復，已重新加入有效客戶及公告推播名單。", build_quick([
+                    ("客戶名單", "客戶管理"), ("停用名單", "停用名單")])
+
+            data = list_customers()
+            blocked_view = bool(customer_blocked_page)
+            records = data["blocked_customers"] if blocked_view else data["customers"]
+            match = customer_blocked_page or customer_page
+            page = max(1, int(match.group(1) or 1))
+            page_size = 8
+            total_pages = max(1, (len(records) + page_size - 1) // page_size)
+            page = min(page, total_pages)
+            shown = records[(page - 1) * page_size:page * page_size]
+            lines = [f"{'⛔ 已停用客戶' if blocked_view else '👥 有效客戶名單'}｜共 {len(records)} 位｜第 {page}/{total_pages} 頁"]
+            actions = []
+            for offset, uid in enumerate(shown, start=(page - 1) * page_size + 1):
+                lines.append(f"{offset}. {uid[:5]}...{uid[-5:]}")
+                label = f"恢復 {offset}" if blocked_view else f"停用 {offset}"
+                command_text = f"客戶恢復確認 {uid}" if blocked_view else f"客戶停用確認 {uid}"
+                actions.append((label, command_text))
+            if not shown:
+                lines.append("目前沒有客戶資料。")
+            if page > 1:
+                actions.append(("上一頁", f"{'停用名單' if blocked_view else '客戶管理'} {page - 1}"))
+            if page < total_pages:
+                actions.append(("下一頁", f"{'停用名單' if blocked_view else '客戶管理'} {page + 1}"))
+            actions.append(("查看停用名單" if not blocked_view else "返回有效名單",
+                            "停用名單" if not blocked_view else "客戶管理"))
+            return "\\n".join(lines), build_quick(actions[:13])
+        except Exception as exc:
+            logger.exception("管理員客戶管理操作失敗")
+            return f"客戶管理操作失敗：{type(exc).__name__}，請稍後再試。", default_quick
+
     # 客戶回饋：先輸入「回饋」，再輸入內容；管理指令只允許管理員使用。
     if command in ("回饋", "意見回饋", "feedback"):
         if not user_id:
