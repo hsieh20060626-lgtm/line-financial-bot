@@ -46,7 +46,7 @@ def normalize_symbol(symbol: str) -> tuple[str, str]:
             except Exception as exc:
                 logger.warning("Yahoo 股票代碼辨識失敗 (%s)：%s", candidate, type(exc).__name__)
                 frame = pd.DataFrame()
-                set_cached(hist_key, frame)
+                set_cached(hist_key, frame, ttl=_FAILURE_TTL)
         if frame is not None and not frame.empty:
             result = (candidate, "TW")
             set_cached(key, result)
@@ -54,7 +54,7 @@ def normalize_symbol(symbol: str) -> tuple[str, str]:
 
     # A short negative cache prevents repeated .TW/.TWO probes during an outage.
     result = (raw + ".TW", "TW")
-    set_cached(key, result, ttl=300 if result else _FAILURE_TTL)
+    set_cached(key, result, ttl=_FAILURE_TTL)
     return result
 
 
@@ -148,7 +148,7 @@ def _fetch_finmind_taifex() -> dict[str, Any] | None:
 
     dates = sorted(by_date)
     if not dates:
-        set_cached(key, None)
+        set_cached(key, None, ttl=_FAILURE_TTL)
         return None
 
     def front_contract(day: str) -> dict[str, Any] | None:
@@ -175,7 +175,7 @@ def _fetch_finmind_taifex() -> dict[str, Any] | None:
         }
     except (TypeError, ValueError, ZeroDivisionError):
         result = None
-    set_cached(key, result)
+    set_cached(key, result, ttl=300 if result else _FAILURE_TTL)
     return result
 
 
@@ -191,18 +191,18 @@ def fetch_benchmarks(market: str) -> dict[str, Any]:
                {"SP500": "^GSPC", "NASDAQ": "^IXIC", "SOX": "^SOX", "VIX": "^VIX"})
     result = {}
     for name, ticker in symbols.items():
-        key = ("yahoo_history", ticker, (("period", "10d"), ("auto_adjust", False)))
+        key = ("yahoo_history", ticker, tuple(sorted({"period": "10d", "auto_adjust": False}.items())))
         found, raw = get_cached(key, _HISTORY_TTL)
         if not found:
             try:
                 raw = yf.Ticker(ticker).history(
                     period="10d", auto_adjust=False, timeout=10
                 )
-                set_cached(key, raw if raw is not None and not raw.empty else pd.DataFrame())
+                set_cached(key, raw if raw is not None and not raw.empty else pd.DataFrame(), ttl=_HISTORY_TTL if raw is not None and not raw.empty else _FAILURE_TTL)
             except Exception as exc:
                 logger.warning("Yahoo 市場指標查詢失敗 (%s)：%s", ticker, type(exc).__name__)
                 raw = pd.DataFrame()
-                set_cached(key, raw)
+                set_cached(key, raw, ttl=_FAILURE_TTL)
         hist = _clean_history(raw)
         if len(hist) >= 2:
             prev, last = float(hist.Close.iloc[-2]), float(hist.Close.iloc[-1])
