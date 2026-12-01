@@ -12,6 +12,9 @@ from datetime import date, timedelta
 
 import requests
 import yfinance as yf
+import pandas as pd
+
+from shared_cache import get_cached, set_cached
 from flask import Flask, request, abort
 
 from linebot.v3 import WebhookHandler
@@ -88,31 +91,32 @@ COLOR_INFO = "#2C3E50"
 # ==================================================
 
 # ---- 簡易快取：減少 yfinance 被限流、加快回覆速度 ----
-_cache = {}
-
-
 def cache_get(key, ttl):
-    hit = _cache.get(key)
-    if hit and time.time() - hit[0] < ttl:
-        return hit[1]
-    return None
+    found, value = get_cached(key, ttl)
+    return value if found else None
 
 
 def cache_set(key, value):
-    if len(_cache) > 500:  # 避免無限成長
-        _cache.clear()
-    _cache[key] = (time.time(), value)
+    set_cached(key, value)
 
 
 def fetch_history(symbol, ttl=300, **kwargs):
-    """取得歷史價格（已去除沒有收盤價的列），有資料才快取。"""
-    key = ("hist", symbol, tuple(sorted(kwargs.items())))
-    hit = cache_get(key, ttl)
-    if hit is not None:
-        return hit
+    """取得歷史價格；成功資料共用快取，短暫失敗也短暫快取以避免連續撞 API。"""
+    key = ("yahoo_history", symbol, tuple(sorted({"auto_adjust": False, **kwargs}.items())))
+    found, cached = get_cached(key, ttl)
+    if found:
+        return cached
 
-    hist = yf.Ticker(symbol).history(auto_adjust=False, timeout=8, **kwargs)
+    try:
+        hist = yf.Ticker(symbol).history(auto_adjust=False, timeout=10, **kwargs)
+    except Exception as exc:
+        logger.warning("Yahoo 歷史行情查詢失敗 (%s)：%s", symbol, type(exc).__name__)
+        hist = pd.DataFrame()
+        cache_set(key, hist)
+        return hist
+
     if hist.empty or "Close" not in hist.columns:
+        cache_set(key, pd.DataFrame())
         return hist.iloc[0:0]
     hist = hist.dropna(subset=["Close"])
     if not hist.empty:
@@ -134,33 +138,32 @@ def fetch_asset_history(symbol, **kwargs):
 
 
 def get_info(symbol):
-    """取得公司資訊（yfinance 的 info 很慢，因此快取 1 小時）。"""
+    """取得公司資訊；與 AI 基本面共用快取，失敗結果短暫快取避免連續請求。"""
     key = ("info", symbol)
-    hit = cache_get(key, 3600)
-    if hit is not None:
-        return hit
+    found, info = get_cached(key, 3600)
+    if found:
+        return info
     try:
         info = yf.Ticker(symbol).info or {}
-    except Exception:
+    except Exception as exc:
+        logger.warning("Yahoo 公司資訊查詢失敗 (%s)：%s", symbol, type(exc).__name__)
         info = {}
-    if info:
-        cache_set(key, info)
+    cache_set(key, info)
     return info
 
 
 def get_quarterly(symbol):
-    """取得季度損益表（快取 6 小時）。"""
+    """取得季度損益表；與 AI 基本面共用快取。"""
     key = ("quarterly", symbol)
-    hit = cache_get(key, 6 * 3600)
-    if hit is not None:
-        return hit
+    found, data = get_cached(key, 6 * 3600)
+    if found:
+        return data
     try:
         data = yf.Ticker(symbol).quarterly_income_stmt
     except Exception as exc:
-        logger.warning("取得季度財報失敗 (%s)：%s", symbol, exc)
-        return None
-    if data is not None and not data.empty:
-        cache_set(key, data)
+        logger.warning("取得季度財報失敗 (%s)：%s", symbol, type(exc).__name__)
+        data = None
+    cache_set(key, data)
     return data
 
 
