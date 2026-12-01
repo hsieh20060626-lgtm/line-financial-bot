@@ -6,6 +6,8 @@ from typing import Any
 import math
 import yfinance as yf
 
+from shared_cache import get_cached, set_cached
+
 
 def _number(value):
     try:
@@ -47,11 +49,16 @@ def fetch_fundamentals(symbol: str, market: str) -> dict[str, Any]:
                 "missing_fields": ["EPS（近四季）", "本益比", "營收年增率", "獲利年增率", "獲利率"],
                 "source": "Yahoo Finance"}
 
-    info = {}
-    try:
-        info = ticker.get_info() or {}
-    except Exception as exc:
-        errors.append(f"公司資訊 API 失敗（{type(exc).__name__}）")
+    info_key = ("info", symbol)
+    found, info = get_cached(info_key, 3600)
+    if not found:
+        try:
+            info = ticker.get_info() or {}
+        except Exception as exc:
+            errors.append(f"公司資訊 API 失敗（{type(exc).__name__}）")
+            info = {}
+        # Negative cache is short; successful company profiles are reused for 1 hour.
+        set_cached(info_key, info)
 
     if str(info.get("quoteType", "")).upper() == "ETF":
         def etf_number(*keys):
@@ -89,11 +96,15 @@ def fetch_fundamentals(symbol: str, market: str) -> dict[str, Any]:
     profit_margin = info_number("profitMargins")
     market_price = info_number("currentPrice", "regularMarketPrice")
 
-    quarterly = None
-    try:
-        quarterly = ticker.quarterly_income_stmt
-    except Exception as exc:
-        errors.append(f"季度財報 API 失敗（{type(exc).__name__}）")
+    quarterly_key = ("quarterly", symbol)
+    found, quarterly = get_cached(quarterly_key, 6 * 3600)
+    if not found:
+        try:
+            quarterly = ticker.quarterly_income_stmt
+        except Exception as exc:
+            errors.append(f"季度財報 API 失敗（{type(exc).__name__}）")
+            quarterly = None
+        set_cached(quarterly_key, quarterly)
 
     eps_rows = _statement_value(quarterly, (
         "Diluted EPS", "Basic EPS", "Diluted Earnings Per Share", "Basic Earnings Per Share"))
