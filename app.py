@@ -701,12 +701,13 @@ def build_history_chart_url(hist, series_label="收盤價"):
     if points.empty:
         return None
 
-    # 超過五年的長區間改用「年/月」標籤，避免只顯示月/日而看不出年份。
+    # 超過六年的長區間只顯示年份，避免 X 軸標籤過於密集。
     try:
         span_days = (points.index[-1] - points.index[0]).days
     except (AttributeError, TypeError):
         span_days = 0
-    use_year_month = span_days >= 365 * 5
+    use_year_only = span_days > 365 * 6
+    use_year_month = 365 * 5 <= span_days <= 365 * 6
 
     # 控制圖片網址長度；長區間均勻抽樣，保留整段走勢輪廓。
     max_points = 24
@@ -721,9 +722,9 @@ def build_history_chart_url(hist, series_label="收盤價"):
     values = []
     for timestamp, row in points.iterrows():
         try:
-            labels.append(timestamp.strftime("%Y/%m" if use_year_month else "%m/%d"))
+            labels.append(timestamp.strftime("%Y" if use_year_only else ("%Y/%m" if use_year_month else "%m/%d")))
         except AttributeError:
-            labels.append(str(timestamp)[:10])
+            labels.append(str(timestamp)[:4] if use_year_only else (str(timestamp)[:7].replace("-", "/") if use_year_month else str(timestamp)[:10]))
         values.append(round(float(row["Close"]), 2))
 
     # 以完整查詢區間的實際股價計算 Y 軸範圍，避免 Chart.js 自動刻度出現負數。
