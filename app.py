@@ -692,8 +692,8 @@ def quote_card(target, hist):
     return make_card(card_title(target, change), "今日漲跌幅", color, rows, footer)
 
 
-def build_history_chart_url(hist):
-    """將歷史收盤價轉成 LINE Flex 可載入的走勢圖圖片網址。"""
+def build_history_chart_url(hist, series_label="收盤價"):
+    """將歷史收盤價、指數或匯率轉成 LINE Flex 可載入的走勢圖圖片網址。"""
     if hist is None or hist.empty or "Close" not in hist.columns:
         return None
 
@@ -734,7 +734,7 @@ def build_history_chart_url(hist):
         "data": {
             "labels": labels,
             "datasets": [{
-                "label": "收盤價",
+                "label": series_label,
                 "data": values,
                 "borderColor": "#2463EB",
                 "backgroundColor": "rgba(36, 99, 235, 0.12)",
@@ -827,8 +827,11 @@ def period_card(target, hist, subtitle):
         f"資料代碼：{target['symbol']}",
     ]
 
-    # 今日漲跌由 quote_card 顯示，不經過此函式；僅個股歷史區間附圖。
-    chart_url = None if target["is_asset"] else build_history_chart_url(hist)
+    # 今日漲跌由 quote_card 顯示；歷史區間支援個股、全球指數與外匯走勢圖。
+    chart_url = None
+    if not target["is_asset"] or target["kind"] in ("index", "fx"):
+        series_label = "匯率" if is_fx else ("指數點位" if target["kind"] == "index" else "收盤價")
+        chart_url = build_history_chart_url(hist, series_label=series_label)
     return make_card(
         card_title(target, change),
         subtitle,
