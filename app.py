@@ -701,13 +701,14 @@ def build_history_chart_url(hist, series_label="收盤價"):
     if points.empty:
         return None
 
-    # 超過六年的長區間只顯示年份，避免 X 軸標籤過於密集。
+    # 依整段時間跨度決定 X 軸日期格式，避免跨年度時只顯示月/日而重複。
+    # 一年內顯示月/日；1～6 年顯示年/月；超過 6 年只顯示年份。
     try:
         span_days = (points.index[-1] - points.index[0]).days
     except (AttributeError, TypeError):
         span_days = 0
     use_year_only = span_days > 365 * 6
-    use_year_month = 365 * 5 <= span_days <= 365 * 6
+    use_year_month = 365 < span_days <= 365 * 6
 
     # 控制圖片網址長度；長區間均勻抽樣，保留整段走勢輪廓。
     max_points = 24
