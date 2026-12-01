@@ -702,7 +702,7 @@ def build_history_chart_url(hist):
         return None
 
     # 控制圖片網址長度；長區間均勻抽樣，保留整段走勢輪廓。
-    max_points = 36
+    max_points = 24
     if len(points) > max_points:
         positions = [
             round(i * (len(points) - 1) / (max_points - 1))
@@ -763,12 +763,33 @@ def build_history_chart_url(hist):
         },
     }
 
-    config = json.dumps(chart_config, ensure_ascii=False, separators=(",", ":"))
-    return (
-        "https://quickchart.io/chart?width=900&height=405&devicePixelRatio=2"
-        "&format=png&backgroundColor=white&version=4&c="
-        + quote(config, safe="")
-    )
+    # LINE Flex Message 的圖片 URL 上限為 2,000 字元。
+    # 若資料點較多導致網址接近上限，就逐步均勻減少資料點，
+    # 避免 LINE 拒絕整張行情卡片，造成使用者完全收不到回覆。
+    while True:
+        config = json.dumps(chart_config, ensure_ascii=False, separators=(",", ":"))
+        chart_url = (
+            "https://quickchart.io/chart?width=900&height=405&devicePixelRatio=2"
+            "&format=png&backgroundColor=white&version=4&c="
+            + quote(config, safe="")
+        )
+        if len(chart_url) <= 1900:
+            return chart_url
+
+        current_labels = chart_config["data"]["labels"]
+        current_values = chart_config["data"]["datasets"][0]["data"]
+        if len(current_labels) <= 8:
+            logger.warning("歷史走勢圖網址仍過長，取消附圖以確保行情卡片可正常回覆")
+            return None
+
+        next_count = max(8, len(current_labels) - 4)
+        positions = [
+            round(i * (len(current_labels) - 1) / (next_count - 1))
+            for i in range(next_count)
+        ]
+        chart_config["data"]["labels"] = [current_labels[i] for i in positions]
+        chart_config["data"]["datasets"][0]["data"] = [current_values[i] for i in positions]
+        chart_config["data"]["datasets"][0]["pointRadius"] = [0] * (next_count - 1) + [4]
 
 
 def period_card(target, hist, subtitle):
