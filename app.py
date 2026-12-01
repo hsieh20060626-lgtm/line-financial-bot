@@ -2403,6 +2403,31 @@ def handle_message(event):
         logger.exception("LINE 訊息事件排程失敗")
 
 
+def _is_admin_management_command(text):
+    """Return True only for commands that a blocked administrator may still use."""
+    value = str(text or "").strip()
+    return bool(
+        re.fullmatch(r"客戶管理(?:\\s+\\d+)?", value)
+        or re.fullmatch(r"停用名單(?:\\s+\\d+)?", value)
+        or re.fullmatch(r"(?:客戶停用確認|客戶恢復確認|確認停用客戶|確認恢復客戶)\\s+U[A-Za-z0-9]{9,}", value)
+        or value in {"回饋列表", "回饋全部", "回饋待處理", "回饋評估中", "回饋已完成", "回饋不採用"}
+        or re.fullmatch(r"回饋(?:處理|評估|完成|不採用)\\s+FB-[A-Za-z0-9-]+", value)
+        or value.startswith("公告確認 ")
+    )
+
+
+def _is_blocked_for_service(user_id):
+    """Check the Google Sheets block list; fail closed if the check is unavailable."""
+    if not user_id:
+        return False
+    try:
+        from google_sheet_registry import is_customer_blocked
+        return is_customer_blocked(user_id)
+    except Exception:
+        logger.exception("客戶停用狀態無法確認；基於安全原則拒絕一般服務")
+        return True
+
+
 def _process_message_event(event):
     user_text = event.message.text or ""
     user_id = getattr(event.source, "user_id", None)
@@ -2412,11 +2437,18 @@ def _process_message_event(event):
         logger.warning("忽略重複 LINE Webhook 事件")
         return
 
+    is_admin = bool(
+        user_id and ADMIN_USER_ID and hmac.compare_digest(user_id, ADMIN_USER_ID)
+    )
+    if _is_blocked_for_service(user_id) and not (
+        is_admin and _is_admin_management_command(user_text)
+    ):
+        logger.info("停用客戶訊息已略過，未提供一般服務")
+        return
+
     # 管理員公告必須先取得 Google 試算表的持久化鎖；失敗時採 fail-closed。
     if (
-        user_id
-        and ADMIN_USER_ID
-        and hmac.compare_digest(user_id, ADMIN_USER_ID)
+        is_admin
         and user_text.startswith("公告確認 ")
     ):
         announcement = user_text[len("公告確認 "):].strip()
@@ -2512,6 +2544,9 @@ def _process_postback_event(event):
         logger.warning("忽略重複 LINE Postback 事件")
         return
     user_id = getattr(event.source, "user_id", None)
+    if _is_blocked_for_service(user_id):
+        logger.info("停用客戶 Postback 已略過，未提供一般服務")
+        return
     if user_id:
         _executor.submit(register_customer, user_id)
     data = event.postback.data or ""
