@@ -5,6 +5,8 @@ import hmac
 import logging
 import hashlib
 import threading
+import json
+from urllib.parse import quote
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from datetime import date, timedelta
 
@@ -454,7 +456,7 @@ def trend_color(value):
     return COLOR_FLAT
 
 
-def make_card(title, subtitle, color, rows, footer=None):
+def make_card(title, subtitle, color, rows, footer=None, chart_url=None):
     """產生像表格一樣的卡片：彩色標題、中間資料列、底部小字。"""
     footer = footer or []
     contents = []
@@ -492,6 +494,17 @@ def make_card(title, subtitle, color, rows, footer=None):
                     "wrap": True,
                 },
             ],
+        })
+
+    if chart_url:
+        contents.append({"type": "separator", "margin": "lg"})
+        contents.append({
+            "type": "image",
+            "url": chart_url,
+            "size": "full",
+            "aspectRatio": "20:9",
+            "aspectMode": "fit",
+            "margin": "lg",
         })
 
     if footer:
@@ -679,8 +692,81 @@ def quote_card(target, hist):
     return make_card(card_title(target, change), "今日漲跌幅", color, rows, footer)
 
 
+def build_history_chart_url(hist):
+    """將歷史收盤價轉成 LINE Flex 可載入的走勢圖圖片網址。"""
+    if hist is None or hist.empty or "Close" not in hist.columns:
+        return None
+
+    points = hist.dropna(subset=["Close"])
+    if points.empty:
+        return None
+
+    # 控制圖片網址長度；長區間均勻抽樣，保留整段走勢輪廓。
+    max_points = 36
+    if len(points) > max_points:
+        positions = [
+            round(i * (len(points) - 1) / (max_points - 1))
+            for i in range(max_points)
+        ]
+        points = points.iloc[positions]
+
+    labels = []
+    values = []
+    for timestamp, row in points.iterrows():
+        try:
+            labels.append(timestamp.strftime("%m/%d"))
+        except AttributeError:
+            labels.append(str(timestamp)[:10])
+        values.append(round(float(row["Close"]), 2))
+
+    chart_config = {
+        "type": "line",
+        "data": {
+            "labels": labels,
+            "datasets": [{
+                "label": "收盤價",
+                "data": values,
+                "borderColor": "#2463EB",
+                "backgroundColor": "rgba(36, 99, 235, 0.12)",
+                "borderWidth": 3,
+                "pointRadius": [0] * (len(values) - 1) + [4],
+                "pointBackgroundColor": "#2463EB",
+                "pointBorderWidth": 0,
+                "fill": True,
+                "tension": 0.22,
+            }],
+        },
+        "options": {
+            "responsive": False,
+            "plugins": {"legend": {"display": False}},
+            "scales": {
+                "x": {
+                    "grid": {"display": False},
+                    "ticks": {
+                        "maxTicksLimit": 6,
+                        "maxRotation": 0,
+                        "autoSkip": True,
+                    },
+                },
+                "y": {
+                    "beginAtZero": False,
+                    "grace": "8%",
+                    "ticks": {"maxTicksLimit": 5},
+                },
+            },
+        },
+    }
+
+    config = json.dumps(chart_config, ensure_ascii=False, separators=(",", ":"))
+    return (
+        "https://quickchart.io/chart?width=900&height=405&devicePixelRatio=2"
+        "&format=png&backgroundColor=white&version=4&c="
+        + quote(config, safe="")
+    )
+
+
 def period_card(target, hist, subtitle):
-    """區間漲跌卡片。"""
+    """區間漲跌卡片；股票歷史區間附收盤價走勢圖。"""
     d = target["decimals"]
     is_fx = target["kind"] == "fx"
 
@@ -704,7 +790,16 @@ def period_card(target, hist, subtitle):
         f"資料代碼：{target['symbol']}",
     ]
 
-    return make_card(card_title(target, change), subtitle, color, rows, footer)
+    # 今日漲跌由 quote_card 顯示，不經過此函式；僅個股歷史區間附圖。
+    chart_url = None if target["is_asset"] else build_history_chart_url(hist)
+    return make_card(
+        card_title(target, change),
+        subtitle,
+        color,
+        rows,
+        footer,
+        chart_url=chart_url,
+    )
 
 
 # ==================================================
