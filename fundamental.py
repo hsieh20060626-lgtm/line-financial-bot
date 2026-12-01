@@ -58,7 +58,7 @@ def fetch_fundamentals(symbol: str, market: str) -> dict[str, Any]:
             errors.append(f"公司資訊 API 失敗（{type(exc).__name__}）")
             info = {}
         # Negative cache is short; successful company profiles are reused for 1 hour.
-        set_cached(info_key, info)
+        set_cached(info_key, info, ttl=60 if errors else 3600)
 
     if str(info.get("quoteType", "")).upper() == "ETF":
         def etf_number(*keys):
@@ -104,7 +104,7 @@ def fetch_fundamentals(symbol: str, market: str) -> dict[str, Any]:
         except Exception as exc:
             errors.append(f"季度財報 API 失敗（{type(exc).__name__}）")
             quarterly = None
-        set_cached(quarterly_key, quarterly)
+        set_cached(quarterly_key, quarterly, ttl=120 if quarterly is None or getattr(quarterly, 'empty', True) else 6 * 3600)
 
     eps_rows = _statement_value(quarterly, (
         "Diluted EPS", "Basic EPS", "Diluted Earnings Per Share", "Basic Earnings Per Share"))
