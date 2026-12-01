@@ -1756,12 +1756,12 @@ def handle_command(text, user_id=None):
     command = text.lower()
 
     # 管理員客戶管理：所有操作均再次驗證管理員身分。
-    customer_page = re.fullmatch(r"客戶管理(?:\\s+(\\d+))?", text)
-    customer_blocked_page = re.fullmatch(r"停用名單(?:\\s+(\\d+))?", text)
-    customer_disable = re.fullmatch(r"客戶停用確認\\s+(U[A-Za-z0-9]{9,})", text)
-    customer_restore = re.fullmatch(r"客戶恢復確認\\s+(U[A-Za-z0-9]{9,})", text)
-    customer_delete_confirm = re.fullmatch(r"確認停用客戶\\s+(U[A-Za-z0-9]{9,})", text)
-    customer_restore_confirm = re.fullmatch(r"確認恢復客戶\\s+(U[A-Za-z0-9]{9,})", text)
+    customer_page = re.fullmatch(r"客戶管理(?:\s+(\d+))?", text)
+    customer_blocked_page = re.fullmatch(r"停用名單(?:\s+(\d+))?", text)
+    customer_disable = re.fullmatch(r"客戶停用確認\s+(U[A-Za-z0-9]{9,})", text)
+    customer_restore = re.fullmatch(r"客戶恢復確認\s+(U[A-Za-z0-9]{9,})", text)
+    customer_delete_confirm = re.fullmatch(r"確認停用客戶\s+(U[A-Za-z0-9]{9,})", text)
+    customer_restore_confirm = re.fullmatch(r"確認恢復客戶\s+(U[A-Za-z0-9]{9,})", text)
     if (customer_page or customer_blocked_page or customer_disable or customer_restore
             or customer_delete_confirm or customer_restore_confirm):
         if not ADMIN_USER_ID or not user_id or not hmac.compare_digest(user_id, ADMIN_USER_ID):
@@ -1770,11 +1770,11 @@ def handle_command(text, user_id=None):
             from google_sheet_registry import list_customers, delete_customer, restore_customer
             if customer_disable:
                 uid = customer_disable.group(1)
-                return (f"⚠️ 確認停用客戶？\\nUID：{uid}\\n停用後會從有效名單及公告推播移除，且不會因再次傳訊而自動恢復。",
+                return (f"⚠️ 確認停用客戶？\nUID：{uid}\n停用後會從有效名單及公告推播移除，且不會因再次傳訊而自動恢復。",
                         build_quick([("確認停用", f"確認停用客戶 {uid}"), ("取消", "客戶管理")]))
             if customer_restore:
                 uid = customer_restore.group(1)
-                return (f"確認恢復這位客戶？\\nUID：{uid}\\n恢復後會重新加入有效名單及公告推播。",
+                return (f"確認恢復這位客戶？\nUID：{uid}\n恢復後會重新加入有效名單及公告推播。",
                         build_quick([("確認恢復", f"確認恢復客戶 {uid}"), ("取消", "停用名單")]))
             if customer_delete_confirm:
                 delete_customer(customer_delete_confirm.group(1))
@@ -1809,7 +1809,7 @@ def handle_command(text, user_id=None):
                 actions.append(("下一頁", f"{'停用名單' if blocked_view else '客戶管理'} {page + 1}"))
             actions.append(("查看停用名單" if not blocked_view else "返回有效名單",
                             "停用名單" if not blocked_view else "客戶管理"))
-            return "\\n".join(lines), build_quick(actions[:13])
+            return "\n".join(lines), build_quick(actions[:13])
         except Exception as exc:
             logger.exception("管理員客戶管理操作失敗")
             return f"客戶管理操作失敗：{type(exc).__name__}，請稍後再試。", default_quick
