@@ -32,7 +32,7 @@ class GoogleSheetRegistryTests(unittest.TestCase):
             session.post.assert_called_once_with(
                 "https://example.test/exec",
                 json={"action": "add", "userId": "U-test", "apiSecret": "test-secret"},
-                timeout=5,
+                timeout=15,
             )
             response.raise_for_status.assert_called_once()
 
