@@ -8,10 +8,25 @@ Legacy contracts:
 import logging
 import os
 import time
+import threading
 
 import requests
 
 logger = logging.getLogger(__name__)
+
+# 每位 UID 的停用狀態快取 24 小時，降低 Apps Script／Google 試算表請求量。
+_BLOCK_STATUS_CACHE_TTL = 24 * 60 * 60
+_block_status_cache = {}
+_block_status_cache_lock = threading.Lock()
+
+
+def invalidate_customer_block_cache(user_id):
+    """管理員停用／恢復客戶成功後，立即清除該 UID 的本程序快取。"""
+    if not isinstance(user_id, str):
+        return
+    with _block_status_cache_lock:
+        _block_status_cache.pop(user_id.strip(), None)
+
 
 
 def _endpoint():
@@ -173,11 +188,39 @@ def list_customers(session=None):
 
 
 def is_customer_blocked(user_id, session=None):
-    """Check the persistent block list. Raises on lookup failure so callers can fail closed."""
+    """Check block status with a 24-hour per-UID cache; lookup failures are not cached."""
     if not isinstance(user_id, str) or not user_id.startswith("U") or len(user_id) < 10:
         raise ValueError("LINE UID 格式不正確")
+
+    uid = user_id.strip()
+    now = time.monotonic()
+
+    # 自訂 session（例如測試）不共用正式環境快取。
+    if session is None:
+        with _block_status_cache_lock:
+            cached = _block_status_cache.get(uid)
+            if cached and now - cached[0] < _BLOCK_STATUS_CACHE_TTL:
+                return cached[1]
+            if cached:
+                _block_status_cache.pop(uid, None)
+
+    # 沿用既有 Apps Script API，一次讀取名單後判斷 UID。
     data = list_customers(session=session)
-    return user_id.strip() in set(data["blocked_customers"])
+    blocked = uid in set(data["blocked_customers"])
+
+    if session is None:
+        with _block_status_cache_lock:
+            # 控制快取大小，並順便清除過期項目。
+            if len(_block_status_cache) > 5000:
+                cutoff = time.monotonic() - _BLOCK_STATUS_CACHE_TTL
+                for key, (created_at, _) in list(_block_status_cache.items()):
+                    if created_at < cutoff:
+                        _block_status_cache.pop(key, None)
+                if len(_block_status_cache) > 5000:
+                    _block_status_cache.clear()
+            _block_status_cache[uid] = (now, blocked)
+
+    return blocked
 
 
 def _customer_admin_action(action, user_id, session=None):
@@ -197,6 +240,9 @@ def _customer_admin_action(action, user_id, session=None):
     result_key = "deleted" if action == "delete_customer" else "restored"
     if not isinstance(payload, dict) or payload.get("status") != "success" or payload.get(result_key) is not True:
         raise RuntimeError("客戶狀態更新未通過驗證")
+
+    # 狀態變更成功後，立即讓本 Render 程序中的該 UID 快取失效。
+    invalidate_customer_block_cache(user_id)
     return payload
 
 
