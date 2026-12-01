@@ -138,6 +138,67 @@ def get_customer_list_details(session=None):
     }
 
 
+
+def _valid_customer_ids(values):
+    result, seen = [], set()
+    for value in values:
+        if isinstance(value, str):
+            uid = value.strip()
+            if uid.startswith("U") and len(uid) >= 10 and uid not in seen:
+                result.append(uid)
+                seen.add(uid)
+    return result
+
+
+def list_customers(session=None):
+    """Return active and blocked LINE customer IDs for administrator management."""
+    client = session or requests
+    try:
+        response = client.post(_endpoint(), json=_api_payload({"action": "list_customers"}), timeout=8)
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.RequestException, RuntimeError, ValueError) as exc:
+        raise RuntimeError(f"客戶名單讀取失敗：{type(exc).__name__}") from None
+    if (not isinstance(payload, dict) or payload.get("status") != "success"
+            or not isinstance(payload.get("customers"), list)
+            or not isinstance(payload.get("blockedCustomers"), list)):
+        raise RuntimeError("客戶管理服務回傳格式錯誤")
+    return {
+        "customers": _valid_customer_ids(payload["customers"]),
+        "blocked_customers": _valid_customer_ids(payload["blockedCustomers"]),
+    }
+
+
+def _customer_admin_action(action, user_id, session=None):
+    if not isinstance(user_id, str) or not user_id.startswith("U") or len(user_id) < 10:
+        raise ValueError("LINE UID 格式不正確")
+    client = session or requests
+    try:
+        response = client.post(
+            _endpoint(),
+            json=_api_payload({"action": action, "userId": user_id.strip()}),
+            timeout=10,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.RequestException, RuntimeError, ValueError) as exc:
+        raise RuntimeError(f"客戶狀態更新失敗：{type(exc).__name__}") from None
+    result_key = "deleted" if action == "delete_customer" else "restored"
+    if not isinstance(payload, dict) or payload.get("status") != "success" or payload.get(result_key) is not True:
+        raise RuntimeError("客戶狀態更新未通過驗證")
+    return payload
+
+
+def delete_customer(user_id, session=None):
+    """Remove a customer from the active list and add them to the block list."""
+    return _customer_admin_action("delete_customer", user_id, session=session)
+
+
+def restore_customer(user_id, session=None):
+    """Remove a customer from the block list and restore them to the active list."""
+    return _customer_admin_action("restore_customer", user_id, session=session)
+
+
 def get_customer_ids(session=None):
     """Backward-compatible helper returning only valid unique LINE IDs."""
     return get_customer_list_details(session=session)["user_ids"]
