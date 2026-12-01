@@ -17,7 +17,7 @@ import yfinance as yf
 from shared_cache import get_cached, set_cached
 
 TW_TZ = timezone(timedelta(hours=8))
-TW_CODE_RE = __import__("re").compile(r"^\\d{4,6}[A-Z]?$")
+TW_CODE_RE = __import__("re").compile(r"^\d{4,6}[A-Z]?$")
 logger = logging.getLogger(__name__)
 _HISTORY_TTL = 300
 _FAILURE_TTL = 60
@@ -35,14 +35,14 @@ def normalize_symbol(symbol: str) -> tuple[str, str]:
 
     for suffix in (".TW", ".TWO"):
         candidate = raw + suffix
-        hist_key = ("yahoo_history", candidate, (("period", "5d"), ("auto_adjust", False)))
+        hist_key = ("yahoo_history", candidate, tuple(sorted({"period": "5d", "auto_adjust": False}.items())))
         found, frame = get_cached(hist_key, _HISTORY_TTL)
         if not found:
             try:
                 frame = yf.Ticker(candidate).history(
                     period="5d", auto_adjust=False, timeout=10
                 )
-                set_cached(hist_key, frame if frame is not None and not frame.empty else pd.DataFrame())
+                set_cached(hist_key, frame if frame is not None and not frame.empty else pd.DataFrame(), ttl=_HISTORY_TTL if frame is not None and not frame.empty else _FAILURE_TTL)
             except Exception as exc:
                 logger.warning("Yahoo 股票代碼辨識失敗 (%s)：%s", candidate, type(exc).__name__)
                 frame = pd.DataFrame()
@@ -54,7 +54,7 @@ def normalize_symbol(symbol: str) -> tuple[str, str]:
 
     # A short negative cache prevents repeated .TW/.TWO probes during an outage.
     result = (raw + ".TW", "TW")
-    set_cached(key, result)
+    set_cached(key, result, ttl=300 if result else _FAILURE_TTL)
     return result
 
 
@@ -74,19 +74,18 @@ def _clean_history(frame: pd.DataFrame) -> pd.DataFrame:
 
 def fetch_daily_history(symbol: str, period: str = "2y") -> dict[str, Any]:
     ticker, market = normalize_symbol(symbol)
-    cache_key = ("yahoo_history", ticker, (("period", period), ("interval", "1d"),
-                                           ("auto_adjust", False)))
+    cache_key = ("yahoo_history", ticker, tuple(sorted({"period": period, "interval": "1d", "auto_adjust": False}.items())))
     found, raw = get_cached(cache_key, _HISTORY_TTL)
     if not found:
         try:
             raw = yf.Ticker(ticker).history(
                 period=period, interval="1d", auto_adjust=False, timeout=12
             )
-            set_cached(cache_key, raw if raw is not None and not raw.empty else pd.DataFrame())
+            set_cached(cache_key, raw if raw is not None and not raw.empty else pd.DataFrame(), ttl=_HISTORY_TTL if raw is not None and not raw.empty else _FAILURE_TTL)
         except Exception as exc:
             logger.warning("Yahoo 日 K 查詢失敗 (%s)：%s", ticker, type(exc).__name__)
             raw = pd.DataFrame()
-            set_cached(cache_key, raw)
+            set_cached(cache_key, raw, ttl=_FAILURE_TTL)
     frame = _clean_history(raw)
     if frame.empty:
         raise ValueError(f"無法取得 {symbol} 的日 K 資料（Yahoo Finance: {ticker}）；請稍後再試。")
@@ -132,7 +131,7 @@ def _fetch_finmind_taifex() -> dict[str, Any] | None:
         rows = response.json().get("data", [])
     except Exception as exc:
         logger.warning("FinMind 台指期市場指標查詢失敗：%s", type(exc).__name__)
-        set_cached(key, None)
+        set_cached(key, None, ttl=_FAILURE_TTL)
         return None
 
     by_date: dict[str, list[dict[str, Any]]] = {}
@@ -219,5 +218,5 @@ def fetch_benchmarks(market: str) -> dict[str, Any]:
         if taifex:
             result["TAIFEX"] = taifex
 
-    set_cached(cache_key, result)
+    set_cached(cache_key, result, ttl=300 if result else _FAILURE_TTL)
     return result
