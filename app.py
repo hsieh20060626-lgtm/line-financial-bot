@@ -96,8 +96,8 @@ def cache_get(key, ttl):
     return value if found else None
 
 
-def cache_set(key, value):
-    set_cached(key, value)
+def cache_set(key, value, ttl=None):
+    set_cached(key, value, ttl)
 
 
 def fetch_history(symbol, ttl=300, **kwargs):
@@ -112,11 +112,11 @@ def fetch_history(symbol, ttl=300, **kwargs):
     except Exception as exc:
         logger.warning("Yahoo 歷史行情查詢失敗 (%s)：%s", symbol, type(exc).__name__)
         hist = pd.DataFrame()
-        cache_set(key, hist)
+        cache_set(key, hist, ttl=60)
         return hist
 
     if hist.empty or "Close" not in hist.columns:
-        cache_set(key, pd.DataFrame())
+        cache_set(key, pd.DataFrame(), ttl=60)
         return hist.iloc[0:0]
     hist = hist.dropna(subset=["Close"])
     if not hist.empty:
@@ -148,7 +148,7 @@ def get_info(symbol):
     except Exception as exc:
         logger.warning("Yahoo 公司資訊查詢失敗 (%s)：%s", symbol, type(exc).__name__)
         info = {}
-    cache_set(key, info)
+    cache_set(key, info, ttl=3600 if info else 60)
     return info
 
 
@@ -163,7 +163,7 @@ def get_quarterly(symbol):
     except Exception as exc:
         logger.warning("取得季度財報失敗 (%s)：%s", symbol, type(exc).__name__)
         data = None
-    cache_set(key, data)
+    cache_set(key, data, ttl=6 * 3600 if data is not None and not data.empty else 120)
     return data
 
 
