@@ -743,7 +743,7 @@ def build_history_chart_url(hist):
                 "x": {
                     "grid": {"display": False},
                     "ticks": {
-                        "font": {"size": 14},
+                        "font": {"size": 20},
                         "color": "#374151",
                         "maxTicksLimit": 6,
                         "maxRotation": 0,
@@ -754,7 +754,7 @@ def build_history_chart_url(hist):
                     "beginAtZero": False,
                     "grace": "8%",
                     "ticks": {
-                        "font": {"size": 14},
+                        "font": {"size": 20},
                         "color": "#374151",
                         "maxTicksLimit": 5,
                     },
