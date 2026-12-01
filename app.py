@@ -1729,6 +1729,37 @@ def push_news():
     return f"已推播 {len(items)} 則新聞給 {len(recipients)} 位。"
 
 
+# LINE 個人檔案名稱快取：降低客戶管理分頁重複呼叫 API 的次數。
+_line_profile_cache = {}
+_line_profile_cache_lock = threading.Lock()
+_LINE_PROFILE_CACHE_TTL = 60 * 60
+_LINE_PROFILE_MISS_TTL = 10 * 60
+
+
+def get_line_display_name(user_id):
+    """取得 LINE 顯示名稱；無權限或使用者資料不可讀時回傳 None。"""
+    now = time.time()
+    with _line_profile_cache_lock:
+        cached = _line_profile_cache.get(user_id)
+        if cached and now - cached[0] < cached[1]:
+            return cached[2]
+
+    display_name = None
+    try:
+        with ApiClient(configuration) as api_client:
+            profile = MessagingApi(api_client).get_profile(user_id)
+        display_name = str(getattr(profile, "display_name", "") or "").strip() or None
+    except Exception as exc:
+        logger.info("無法取得 LINE 顯示名稱（%s）: %s", user_id[:5], type(exc).__name__)
+
+    ttl = _LINE_PROFILE_CACHE_TTL if display_name else _LINE_PROFILE_MISS_TTL
+    with _line_profile_cache_lock:
+        if len(_line_profile_cache) > 1000:
+            _line_profile_cache.clear()
+        _line_profile_cache[user_id] = (now, ttl, display_name)
+    return display_name
+
+
 # ==================================================
 # 11. 指令解析路由
 #     回傳 (內容, 快速選單)；內容可以是文字或卡片
@@ -1796,8 +1827,13 @@ def handle_command(text, user_id=None):
             shown = records[(page - 1) * page_size:page * page_size]
             lines = [f"{'⛔ 已停用客戶' if blocked_view else '👥 有效客戶名單'}｜共 {len(records)} 位｜第 {page}/{total_pages} 頁"]
             actions = []
-            for offset, uid in enumerate(shown, start=(page - 1) * page_size + 1):
-                lines.append(f"{offset}. {uid[:5]}...{uid[-5:]}")
+            # 每頁最多 8 位，平行取得 LINE 顯示名稱；失敗時不影響名單及管理操作。
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                display_names = list(executor.map(get_line_display_name, shown))
+            for offset, (uid, display_name) in enumerate(
+                    zip(shown, display_names), start=(page - 1) * page_size + 1):
+                safe_name = display_name or "無法取得名稱"
+                lines.append(f"{offset}. {safe_name}｜{uid[:5]}...{uid[-5:]}")
                 label = f"恢復 {offset}" if blocked_view else f"停用 {offset}"
                 command_text = f"客戶恢復確認 {uid}" if blocked_view else f"客戶停用確認 {uid}"
                 actions.append((label, command_text))
