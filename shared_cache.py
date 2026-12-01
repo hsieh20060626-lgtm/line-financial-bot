@@ -10,7 +10,7 @@ import time
 from typing import Any
 
 _LOCK = threading.RLock()
-_CACHE: dict[Any, tuple[float, Any]] = {}
+_CACHE: dict[Any, tuple[float, Any, float | None]] = {}
 _MAX_ITEMS = 1000
 
 
@@ -20,23 +20,24 @@ def get_cached(key: Any, ttl: float) -> tuple[bool, Any]:
         item = _CACHE.get(key)
         if item is None:
             return False, None
-        created_at, value = item
-        if now - created_at >= ttl:
+        created_at, value, item_ttl = item
+        effective_ttl = min(ttl, item_ttl) if item_ttl is not None else ttl
+        if now - created_at >= effective_ttl:
             _CACHE.pop(key, None)
             return False, None
         return True, value
 
 
-def set_cached(key: Any, value: Any) -> None:
+def set_cached(key: Any, value: Any, ttl: float | None = None) -> None:
     with _LOCK:
         if len(_CACHE) >= _MAX_ITEMS:
             # Remove expired entries first; otherwise evict the oldest entries.
             now = time.monotonic()
-            expired = [k for k, (created, _) in _CACHE.items()
+            expired = [k for k, (created, _, _) in _CACHE.items()
                        if now - created >= 3600]
             for old_key in expired:
                 _CACHE.pop(old_key, None)
             while len(_CACHE) >= _MAX_ITEMS:
                 oldest = min(_CACHE, key=lambda k: _CACHE[k][0])
                 _CACHE.pop(oldest, None)
-        _CACHE[key] = (time.monotonic(), value)
+        _CACHE[key] = (time.monotonic(), value, ttl)
