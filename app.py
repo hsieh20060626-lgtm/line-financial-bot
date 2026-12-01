@@ -2407,11 +2407,11 @@ def _is_admin_management_command(text):
     """Return True only for commands that a blocked administrator may still use."""
     value = str(text or "").strip()
     return bool(
-        re.fullmatch(r"客戶管理(?:\\s+\\d+)?", value)
-        or re.fullmatch(r"停用名單(?:\\s+\\d+)?", value)
-        or re.fullmatch(r"(?:客戶停用確認|客戶恢復確認|確認停用客戶|確認恢復客戶)\\s+U[A-Za-z0-9]{9,}", value)
+        re.fullmatch(r"客戶管理(?:\s+\\d+)?", value)
+        or re.fullmatch(r"停用名單(?:\s+\\d+)?", value)
+        or re.fullmatch(r"(?:客戶停用確認|客戶恢復確認|確認停用客戶|確認恢復客戶)\s+U[A-Za-z0-9]{9,}", value)
         or value in {"回饋列表", "回饋全部", "回饋待處理", "回饋評估中", "回饋已完成", "回饋不採用"}
-        or re.fullmatch(r"回饋(?:處理|評估|完成|不採用)\\s+FB-[A-Za-z0-9-]+", value)
+        or re.fullmatch(r"回饋(?:處理|評估|完成|不採用)\s+FB-[A-Za-z0-9-]+", value)
         or value.startswith("公告確認 ")
     )
 
