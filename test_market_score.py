@@ -100,6 +100,12 @@ class MarketScoreTests(unittest.TestCase):
         score, _ = score_etf_quality({"is_etf": True})
         self.assertIsNone(score)
 
+    def test_0050_is_recognized_as_taiwan_etf_without_yahoo_quote_type(self):
+        from fundamental import _is_known_tw_etf
+        self.assertTrue(_is_known_tw_etf("0050.TW", "TW"))
+        self.assertFalse(_is_known_tw_etf("NVDA", "US"))
+        self.assertFalse(_is_known_tw_etf("2330.TW", "TW"))
+
     def test_etf_without_quality_data_is_not_a_missing_company_fundamental(self):
         result = calculate_market_score(
             technical={}, fundamental={"is_etf": True, "available": False},
