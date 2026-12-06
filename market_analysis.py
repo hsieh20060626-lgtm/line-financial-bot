@@ -296,8 +296,8 @@ def format_market_analysis(data: dict, position: str | None = None) -> dict:
 
     if fundamental.get("not_applicable") or fundamental.get("is_etf"):
         body += [
-            _section_title("基本面"),
-            _text_component(fundamental.get("reason", "標的不適用一般公司基本面指標。"), "sm"),
+            _section_title("ETF 品質資料"),
+            _text_component(fundamental.get("reason", "此 ETF 不適用一般公司基本面指標。"), "sm"),
         ]
     else:
         eps = f'{fundamental["eps_ttm"]:.2f}' if fundamental.get("eps_ttm") is not None else "缺失"
