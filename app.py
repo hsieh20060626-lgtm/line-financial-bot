@@ -425,6 +425,7 @@ def build_message(content, quick_replies=None):
 
 
 def send_reply(reply_token, content, quick_replies=None):
+    """Send exactly one Reply API request; callers must never retry an invalid reply token."""
     message = build_message(content, quick_replies)
 
     with ApiClient(configuration) as api_client:
@@ -435,6 +436,19 @@ def send_reply(reply_token, content, quick_replies=None):
                 messages=[message],
             )
         )
+
+
+def _log_reply_failure(context, exc):
+    """Log only non-sensitive diagnostics; never log reply tokens or response bodies."""
+    status = getattr(exc, "status", None)
+    if status is None:
+        status = getattr(exc, "status_code", None)
+    logger.error(
+        "LINE Reply API 失敗（context=%s, status=%s, error=%s）",
+        context,
+        status if isinstance(status, int) else "unknown",
+        type(exc).__name__,
+    )
 
 
 # ==================================================
@@ -2481,22 +2495,24 @@ def _process_message_event(event):
 
     if user_id:
         _executor.submit(register_customer, user_id)
+
+    # Separate command execution from LINE delivery. A Reply API failure (especially
+    # Invalid reply token) must not trigger a second request with the same token.
     try:
         future = _executor.submit(handle_command, user_text, user_id=user_id)
         try:
             content, quick = future.result(timeout=REPLY_DEADLINE)
         except FutureTimeout:
-            # 資料來源太慢：趁回覆權杖還有效，先回覆「稍後再試」。
-            # 查詢會在背景繼續跑並存進快取，使用者再傳一次通常就是秒回。
-            logger.warning("查詢超過 %d 秒，先回覆稍後再試：%s", REPLY_DEADLINE, user_text)
+            logger.warning("查詢超過 %d 秒，先回覆稍後再試", REPLY_DEADLINE)
             content, quick = SLOW_TEXT, quick_reply_items()
-        send_reply(event.reply_token, content, quick_replies=quick)
-    except Exception:
-        logger.exception("處理訊息失敗")
+        except Exception as exc:
+            logger.error("指令處理失敗（error=%s）", type(exc).__name__)
+            content, quick = "系統暫時忙碌，請稍後再試。", quick_reply_items()
+
         try:
-            send_reply(event.reply_token, "系統暫時忙碌，請稍後再試。", quick_replies=quick_reply_items())
-        except Exception:
-            logger.exception("備用回覆也失敗")
+            send_reply(event.reply_token, content, quick_replies=quick)
+        except Exception as exc:
+            _log_reply_failure("message", exc)
     finally:
         record_usage(user_id, user_text)
 
@@ -2560,15 +2576,16 @@ def _process_postback_event(event):
         try:
             content, quick, log_text = future.result(timeout=REPLY_DEADLINE)
         except FutureTimeout:
-            logger.warning("日期查詢超過 %d 秒，先回覆稍後再試：%s", REPLY_DEADLINE, data)
-            content, quick = SLOW_TEXT, quick_reply_items()
-        send_reply(event.reply_token, content, quick_replies=quick)
-    except Exception:
-        logger.exception("處理日期選擇失敗")
+            logger.warning("日期查詢超過 %d 秒，先回覆稍後再試", REPLY_DEADLINE)
+            content, quick, log_text = SLOW_TEXT, quick_reply_items(), None
+        except Exception as exc:
+            logger.error("日期查詢處理失敗（error=%s）", type(exc).__name__)
+            content, quick, log_text = "系統暫時忙碌，請稍後再試。", quick_reply_items(), None
+
         try:
-            send_reply(event.reply_token, "系統暫時忙碌，請稍後再試。", quick_replies=quick_reply_items())
-        except Exception:
-            logger.exception("備用回覆也失敗")
+            send_reply(event.reply_token, content, quick_replies=quick)
+        except Exception as exc:
+            _log_reply_failure("postback", exc)
     finally:
         if log_text:
             record_usage(user_id, log_text)

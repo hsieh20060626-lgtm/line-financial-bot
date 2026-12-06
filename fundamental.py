@@ -3,10 +3,23 @@ Missing values remain None; partial data is reported explicitly.
 """
 from __future__ import annotations
 from typing import Any
+import logging
 import math
 import yfinance as yf
 
 from shared_cache import get_cached, set_cached
+
+logger = logging.getLogger(__name__)
+_AUTH_BACKOFF_SECONDS = 15 * 60
+_TRANSIENT_BACKOFF_SECONDS = 5 * 60
+
+
+def _yahoo_failure_ttl(exc: Exception) -> int:
+    """Use a longer negative-cache window for Yahoo auth/rate-limit failures."""
+    message = str(exc).lower()
+    if any(marker in message for marker in ("invalid crumb", "unauthorized", "http 401", "http 429", "too many requests")):
+        return _AUTH_BACKOFF_SECONDS
+    return _TRANSIENT_BACKOFF_SECONDS
 
 
 def _number(value):
@@ -56,9 +69,15 @@ def fetch_fundamentals(symbol: str, market: str) -> dict[str, Any]:
             info = ticker.get_info() or {}
         except Exception as exc:
             errors.append(f"公司資訊 API 失敗（{type(exc).__name__}）")
+            ttl = _yahoo_failure_ttl(exc)
+            logger.warning(
+                "Yahoo 公司資訊查詢失敗（symbol=%s, error=%s, cooldown=%ss）",
+                symbol, type(exc).__name__, ttl,
+            )
             info = {}
-        # Negative cache is short; successful company profiles are reused for 1 hour.
-        set_cached(info_key, info, ttl=60 if errors else 3600)
+            set_cached(info_key, info, ttl=ttl)
+        else:
+            set_cached(info_key, info, ttl=3600 if info else _TRANSIENT_BACKOFF_SECONDS)
 
     if str(info.get("quoteType", "")).upper() == "ETF":
         def etf_number(*keys):
@@ -103,8 +122,19 @@ def fetch_fundamentals(symbol: str, market: str) -> dict[str, Any]:
             quarterly = ticker.quarterly_income_stmt
         except Exception as exc:
             errors.append(f"季度財報 API 失敗（{type(exc).__name__}）")
+            ttl = _yahoo_failure_ttl(exc)
+            logger.warning(
+                "Yahoo 季度財報查詢失敗（symbol=%s, error=%s, cooldown=%ss）",
+                symbol, type(exc).__name__, ttl,
+            )
             quarterly = None
-        set_cached(quarterly_key, quarterly, ttl=120 if quarterly is None or getattr(quarterly, 'empty', True) else 6 * 3600)
+            set_cached(quarterly_key, quarterly, ttl=ttl)
+        else:
+            set_cached(
+                quarterly_key, quarterly,
+                ttl=6 * 3600 if quarterly is not None and not getattr(quarterly, "empty", True)
+                else _TRANSIENT_BACKOFF_SECONDS,
+            )
 
     eps_rows = _statement_value(quarterly, (
         "Diluted EPS", "Basic EPS", "Diluted Earnings Per Share", "Basic Earnings Per Share"))
