@@ -262,9 +262,17 @@ def calculate_market_score(technical, fundamental, chips, market, news,
         "market": score_market(market, market_type),
         "news": score_news(news, news_score),
     }
+    # If an ETF has no usable ETF-quality inputs, its company-fundamental
+    # dimension is not applicable; do not count it as missing coverage.
+    etf_quality_unavailable = bool(
+        fundamental and fundamental.get("is_etf")
+        and details["fundamental"][0] is None
+    )
     not_applicable = [
         key for key in details
-        if (key == "fundamental" and fundamental and fundamental.get("not_applicable"))
+        if (key == "fundamental" and fundamental and (
+            fundamental.get("not_applicable") or etf_quality_unavailable
+        ))
         or (key == "chips" and chips and chips.get("not_applicable"))
     ]
     applicable_weight = sum(WEIGHTS[k] for k in details if k not in not_applicable)
