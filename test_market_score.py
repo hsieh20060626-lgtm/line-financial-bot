@@ -99,6 +99,18 @@ class MarketScoreTests(unittest.TestCase):
         from market_score import score_etf_quality
         score, _ = score_etf_quality({"is_etf": True})
         self.assertIsNone(score)
+
+    def test_etf_without_quality_data_is_not_a_missing_company_fundamental(self):
+        result = calculate_market_score(
+            technical={}, fundamental={"is_etf": True, "available": False},
+            chips={"available": False},
+            market={"SP500": {"change_pct": 1.0}},
+            news=[{"title": "recent news"}], news_score=60,
+        )
+        self.assertIn("fundamental", result["not_applicable_dimensions"])
+        self.assertNotIn("fundamental", result["missing_dimensions"])
+        self.assertEqual(result["applicable_weight"], 80.0)
+        self.assertEqual(result["data_completeness"], 37.5)
     def test_news_is_not_scored_without_ai_sentiment(self):
         result = calculate_market_score({}, {}, {}, {}, [{"title": "recent news"}])
         self.assertIsNone(result["dimensions"]["news"][0])
