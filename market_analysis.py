@@ -238,7 +238,7 @@ def format_market_analysis(data: dict, position: str | None = None) -> dict:
 
     labels = {
         "technical": "技術面",
-        "fundamental": "基本面",
+        "fundamental": "ETF品質" if data["fundamental"].get("is_etf") else "基本面",
         "chips": "籌碼面",
         "market": "市場環境",
         "news": "消息面",
@@ -399,7 +399,8 @@ def format_market_analysis(data: dict, position: str | None = None) -> dict:
         score_text = "不適用" if key in score.get("not_applicable_dimensions", []) else (
             "未評分" if value is None else f"{value:.1f}"
         )
-        plain_lines.append(f"{label} {weights[key]}｜{score_text}｜{'；'.join(reasons[:2]) if reasons else '目前沒有可用的分析依據'}")
+        display_label = "ETF品質" if key == "fundamental" and fundamental.get("is_etf") else label
+        plain_lines.append(f"{display_label} {weights[key]}｜{score_text}｜{'；'.join(reasons[:2]) if reasons else '目前沒有可用的分析依據'}")
     plain_lines += [
         f'日週線：日 K {daily.get("trend", "未提供")}；週 K {weekly.get("trend", "未提供")}',
         "AI 解讀：" + ai_text,
