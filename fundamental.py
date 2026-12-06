@@ -13,6 +13,15 @@ logger = logging.getLogger(__name__)
 _AUTH_BACKOFF_SECONDS = 15 * 60
 _TRANSIENT_BACKOFF_SECONDS = 5 * 60
 
+# Yahoo quoteType is preferred; 0050 is a local fallback when Yahoo omits it.
+_KNOWN_TW_ETF_CODES = {"0050"}
+
+
+def _is_known_tw_etf(symbol: str, market: str) -> bool:
+    code = str(symbol or "").strip().upper().split(".")[0]
+    return market == "TW" and code in _KNOWN_TW_ETF_CODES
+
+
 
 def _yahoo_failure_ttl(exc: Exception) -> int:
     """Use a longer negative-cache window for Yahoo auth/rate-limit failures."""
@@ -79,7 +88,7 @@ def fetch_fundamentals(symbol: str, market: str) -> dict[str, Any]:
         else:
             set_cached(info_key, info, ttl=3600 if info else _TRANSIENT_BACKOFF_SECONDS)
 
-    if str(info.get("quoteType", "")).upper() == "ETF":
+    if str(info.get("quoteType", "")).upper() == "ETF" or _is_known_tw_etf(symbol, market):
         def etf_number(*keys):
             for key in keys:
                 value = _number(info.get(key))
@@ -89,15 +98,23 @@ def fetch_fundamentals(symbol: str, market: str) -> dict[str, Any]:
         price = etf_number("regularMarketPrice", "currentPrice")
         nav = etf_number("navPrice")
         premium = ((price / nav) - 1) * 100 if price is not None and nav and nav > 0 else None
+        expense = etf_number("annualReportExpenseRatio")
+        assets = etf_number("totalAssets")
+        average_volume = etf_number("averageDailyVolume10Day", "averageVolume")
+        available = any(value is not None for value in (expense, assets, average_volume, premium))
         return {
-            "available": True, "is_etf": True,
-            "annual_expense_ratio": etf_number("annualReportExpenseRatio"),
-            "total_assets": etf_number("totalAssets"),
-            "average_volume": etf_number("averageDailyVolume10Day", "averageVolume"),
+            "available": available, "is_etf": True,
+            "annual_expense_ratio": expense,
+            "total_assets": assets,
+            "average_volume": average_volume,
             "nav_price": nav, "market_price": price, "premium_discount_pct": premium,
             "tracking_difference": None, "holdings_concentration": None,
-            "source": "Yahoo Finance ETF profile",
-            "reason": "使用可取得的 ETF 費用率、資產規模、成交量與 NAV 折溢價；追蹤差異及持股集中度未取得時不推估",
+            "source": "Yahoo Finance ETF profile" if info else "本地 ETF 代碼辨識",
+            "reason": (
+                "使用可取得的 ETF 費用率、資產規模、成交量與 NAV 折溢價；追蹤差異及持股集中度未取得時不推估"
+                if available else
+                "已辨識為 ETF；目前未取得 ETF 專屬品質資料，因此不套用公司 EPS／本益比，也不將基本面缺失計為零分"
+            ),
         }
 
     def info_number(*keys):
