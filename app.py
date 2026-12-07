@@ -1803,6 +1803,29 @@ def handle_command(text, user_id=None):
 
     command = text.lower()
 
+    # 管理員專用入口：只有 ADMIN_USER_ID 可以開啟。
+    if command == "管理員":
+        if not ADMIN_USER_ID or not user_id or not hmac.compare_digest(user_id, ADMIN_USER_ID):
+            return "此選單僅限管理員使用。", default_quick
+        return (
+            "🔐 川投顧管理員選單\n請選擇要執行的管理功能：",
+            build_quick([
+                ("客戶管理", "客戶管理"),
+                ("停用名單", "停用名單"),
+                ("回饋列表", "回饋列表"),
+                ("公告管理", "公告"),
+            ])
+        )
+
+    # 公告入口只提供操作說明；實際推播仍須明確輸入「公告確認 內容」。
+    if command == "公告":
+        if not ADMIN_USER_ID or not user_id or not hmac.compare_digest(user_id, ADMIN_USER_ID):
+            return "此功能僅限管理員使用。", default_quick
+        return (
+            "📢 公告發送\n請輸入：公告確認 公告內容\n\n送出後會推播給有效客戶；停用客戶不會收到。請確認內容無誤再送出。",
+            build_quick([("返回管理員選單", "管理員")])
+        )
+
     # 管理員客戶管理：所有操作均再次驗證管理員身分。
     customer_page = re.fullmatch(r"客戶管理(?:\s+(\d+))?", text)
     customer_blocked_page = re.fullmatch(r"停用名單(?:\s+(\d+))?", text)
@@ -2424,8 +2447,9 @@ def _is_admin_management_command(text):
     """Return True only for commands that a blocked administrator may still use."""
     value = str(text or "").strip()
     return bool(
-        re.fullmatch(r"客戶管理(?:\s+\\d+)?", value)
-        or re.fullmatch(r"停用名單(?:\s+\\d+)?", value)
+        value in {"管理員", "公告"}
+        or re.fullmatch(r"客戶管理(?:\s+\d+)?", value)
+        or re.fullmatch(r"停用名單(?:\s+\d+)?", value)
         or re.fullmatch(r"(?:客戶停用確認|客戶恢復確認|確認停用客戶|確認恢復客戶)\s+U[A-Za-z0-9]{9,}", value)
         or value in {"回饋列表", "回饋全部", "回饋待處理", "回饋評估中", "回饋已完成", "回饋不採用"}
         or re.fullmatch(r"回饋(?:處理|評估|完成|不採用)\s+FB-[A-Za-z0-9-]+", value)
