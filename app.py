@@ -1841,12 +1841,46 @@ def handle_command(text, user_id=None):
         return (
             "🔐 川投顧管理員選單\n請選擇要執行的管理功能：",
             build_quick([
+                ("波段選股", "波段選股"),
+                ("緊急檢查", "緊急檢查"),
                 ("客戶管理", "客戶管理"),
                 ("停用名單", "停用名單"),
                 ("回饋列表", "回饋列表"),
                 ("公告管理", "公告"),
             ])
         )
+
+    # 管理員專屬測試功能：台股個股 Top-5 ＋ ETF Top-3 波段選股週報（驗證後再決定是否對外開放）。
+    if command in ("波段選股", "選股", "週報"):
+        if not ADMIN_USER_ID or not user_id or not hmac.compare_digest(user_id, ADMIN_USER_ID):
+            return "此功能目前為管理員測試中，尚未對外開放。", default_quick
+        try:
+            from swing_scanner import run_swing_scan, format_swing_report
+
+            scan = run_swing_scan()
+            return format_swing_report(scan), build_quick([
+                ("緊急檢查", "緊急檢查"),
+                ("返回管理員選單", "管理員"),
+            ])
+        except Exception as exc:
+            logger.exception("管理員波段選股掃描失敗")
+            return f"波段選股掃描暫時失敗：{type(exc).__name__}，請稍後再試。", default_quick
+
+    # 管理員專屬測試功能：盤前突發事件（黃燈）＋台股重點標的硬停損（紅燈）手動巡檢。
+    if command in ("緊急檢查", "緊急預警"):
+        if not ADMIN_USER_ID or not user_id or not hmac.compare_digest(user_id, ADMIN_USER_ID):
+            return "此功能目前為管理員測試中，尚未對外開放。", default_quick
+        try:
+            from emergency_alert import check_emergency
+
+            result = check_emergency(mode="all", force_report=True, respect_cooldown=False)
+            return result["card"], build_quick([
+                ("波段選股", "波段選股"),
+                ("返回管理員選單", "管理員"),
+            ])
+        except Exception as exc:
+            logger.exception("管理員緊急預警檢查失敗")
+            return f"緊急預警檢查暫時失敗：{type(exc).__name__}，請稍後再試。", default_quick
 
     # 公告入口只提供操作說明；實際推播仍須明確輸入「公告確認 內容」。
     if command == "公告":
@@ -2178,8 +2212,13 @@ def handle_command(text, user_id=None):
                 if not analysis_symbol:
                     return f"找不到「{analysis_choice.group(2)}」的台股代號，請確認公司名稱。", default_quick
             position = "held" if analysis_choice.group(1) == "持有" else "unheld"
+            is_admin_user = bool(
+                ADMIN_USER_ID and user_id and hmac.compare_digest(user_id, ADMIN_USER_ID)
+            )
             result = run_market_analysis(analysis_symbol)
-            return format_market_analysis(result, position=position), default_quick
+            return format_market_analysis(
+                result, position=position, show_trade_plan=is_admin_user
+            ), default_quick
         except Exception as exc:
             logger.exception("市場分析失敗")
             return f"市場分析暫時失敗：{type(exc).__name__}。請稍後再試。", default_quick
@@ -2366,6 +2405,88 @@ def push_news_route():
         abort(500)
 
 
+def _push_to_admin(content):
+    """Push a single message strictly to ADMIN_USER_ID (never to regular customers)."""
+    if not ADMIN_USER_ID:
+        raise RuntimeError("尚未設定 ADMIN_USER_ID，無法推播管理員通知")
+    message = build_message(content)
+    with ApiClient(configuration) as api_client:
+        api = MessagingApi(api_client)
+        try:
+            api.push_message(PushMessageRequest(to=ADMIN_USER_ID, messages=[message]))
+        except Exception as exc:
+            status = getattr(exc, "status", None)
+            if status is None:
+                status = getattr(exc, "status_code", None)
+            if status == 429:
+                logger.warning("LINE 管理員推播已達本月額度上限（HTTP 429）")
+                raise LineQuotaExceededError(
+                    "LINE 官方帳號本月推播額度已達上限（HTTP 429），本次未推播。"
+                ) from None
+            raise
+
+
+@app.route("/push_swing", methods=["GET", "POST"])
+def push_swing_route():
+    """管理員專用排程：每週推送台股個股 Top-5 ＋ ETF Top-3 波段選股週報給 ADMIN_USER_ID。"""
+    if not _is_valid_cron_request():
+        abort(403)
+    if not ADMIN_USER_ID:
+        return {"status": "error", "message": "ADMIN_USER_ID 未設定，未推播。"}, 400
+    try:
+        from swing_scanner import run_swing_scan, format_swing_report
+
+        scan = run_swing_scan(force_refresh=True)
+        _push_to_admin(format_swing_report(scan))
+        return {
+            "status": "success",
+            "as_of": scan["as_of"],
+            "market_bull": scan["market_bull"],
+            "top_stocks": [item["code"] for item in scan["top_stocks"]],
+            "top_etfs": [item["code"] for item in scan["top_etfs"]],
+            "sent_to": "admin_only",
+        }
+    except LineQuotaExceededError as exc:
+        return {"status": "quota_exceeded", "message": str(exc)}, 429
+    except Exception as exc:
+        logger.exception("管理員波段週報推播失敗")
+        return {"status": "error", "error": type(exc).__name__}, 500
+
+
+@app.route("/check_emergency", methods=["GET", "POST"])
+def check_emergency_route():
+    """管理員專用緊急預警排程（mode=premarket|close_stop|all）；沒出大事時靜音不發 LINE。"""
+    if not _is_valid_cron_request():
+        abort(403)
+    if not ADMIN_USER_ID:
+        return {"status": "error", "message": "ADMIN_USER_ID 未設定，未推播。"}, 400
+
+    mode = request.args.get("mode", "all")
+    force = request.args.get("force", "").lower() in ("1", "true", "yes")
+    try:
+        from emergency_alert import check_emergency
+
+        result = check_emergency(mode=mode, force_report=force, respect_cooldown=not force)
+        sent = False
+        if result["should_send"]:
+            _push_to_admin(result["card"])
+            sent = True
+        return {
+            "status": "success",
+            "mode": result["mode"],
+            "level": result["level"],
+            "triggered": result["triggered"],
+            "sent": sent,
+            "trigger_count": len(result["triggers"]),
+            "sent_to": "admin_only" if sent else "none",
+        }
+    except LineQuotaExceededError as exc:
+        return {"status": "quota_exceeded", "message": str(exc)}, 429
+    except Exception as exc:
+        logger.exception("管理員緊急預警檢查失敗")
+        return {"status": "error", "error": type(exc).__name__}, 500
+
+
 @app.route("/test_customer_list", methods=["GET"])
 def test_customer_list_route():
     """管理者唯讀測試：只回報有效 UID 數量，不顯示 UID、不發送訊息。"""
@@ -2527,7 +2648,7 @@ def _is_admin_management_command(text):
     """Return True only for commands that a blocked administrator may still use."""
     value = str(text or "").strip()
     return bool(
-        value in {"管理員", "公告"}
+        value in {"管理員", "公告", "波段選股", "選股", "週報", "緊急檢查", "緊急預警"}
         or re.fullmatch(r"客戶管理(?:\s+\d+)?", value)
         or re.fullmatch(r"停用名單(?:\s+\d+)?", value)
         or re.fullmatch(r"(?:客戶停用確認|客戶恢復確認|確認停用客戶|確認恢復客戶)\s+U[A-Za-z0-9]{9,}", value)

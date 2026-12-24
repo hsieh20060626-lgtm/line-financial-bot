@@ -6,7 +6,7 @@ import math
 import threading
 from datetime import datetime, timezone
 
-from indicators import analyze_technical_indicators
+from indicators import analyze_technical_indicators, compute_swing_plan
 from market_data import fetch_daily_history, fetch_benchmarks
 from fundamental import fetch_fundamentals
 from chips_analysis import fetch_stock_chips
@@ -241,7 +241,9 @@ def recommendation_for_position(score: dict, position: str) -> dict:
     }
 
 
-def format_market_analysis(data: dict, position: str | None = None) -> dict:
+def format_market_analysis(
+    data: dict, position: str | None = None, show_trade_plan: bool = False
+) -> dict:
     """回傳 LINE Flex Message 卡片；五大面向固定使用同一張三欄橫向表格。"""
     score = data["score"]
     symbol = data["symbol"]
@@ -278,6 +280,97 @@ def format_market_analysis(data: dict, position: str | None = None) -> dict:
     chips = data["chips"]
     news = data.get("news", [])[:4]
     ai_text = (data.get("ai") or {}).get("text") or "AI 解讀暫時不可用，請以原始資料為準。"
+    swing_plan = compute_swing_plan(daily, position) if (show_trade_plan and position in ("held", "unheld")) else None
+
+    trade_plan_components = []
+    trade_plan_plain = []
+    if swing_plan:
+        trade_plan_components.append(_section_title("🎯 波段價位與風控參考（管理員測試版）"))
+        trade_plan_plain.append("🎯 波段價位與風控參考（管理員測試版）")
+
+        def _metric_box(label: str, value: str, value_color: str = "#1F618D", sub: str = "") -> dict:
+            box_contents = [
+                _text_component(label, "xxs", "#566573", "bold", align="center"),
+                _text_component(value, "sm", value_color, "bold", align="center"),
+            ]
+            if sub:
+                box_contents.append(_text_component(sub, "xxs", "#7F8C8D", align="center"))
+            return {
+                "type": "box",
+                "layout": "vertical",
+                "flex": 1,
+                "backgroundColor": "#F4F6F9",
+                "cornerRadius": "md",
+                "paddingAll": "sm",
+                "spacing": "xs",
+                "contents": box_contents,
+            }
+
+        if swing_plan["position"] == "unheld":
+            entry_range = f"{swing_plan['entry_low']:,.2f}~{swing_plan['entry_high']:,.2f}"
+            trade_plan_components.append({
+                "type": "box",
+                "layout": "horizontal",
+                "spacing": "sm",
+                "margin": "sm",
+                "contents": [
+                    _metric_box("建議進場區間", entry_range, "#1F618D", "MA5~MA10"),
+                    _metric_box("收盤初始止損", f"{swing_plan['stop_loss']:,.2f}", "#C0392B", "-2.8×ATR"),
+                    _metric_box("第一目標參考", f"{swing_plan['target_1']:,.2f}", "#1E8449", "+3.5×ATR"),
+                ],
+            })
+            if swing_plan["below_ma60"]:
+                note = f"⚠️ 目前低於季線 MA60（{swing_plan['ma60']:,.2f}），建議等站回季線再進場"
+                note_bg, note_color = "#FDEDEC", "#B03A2E"
+            else:
+                ma60_str = f"｜季線 {swing_plan['ma60']:,.2f}" if swing_plan["ma60"] is not None else ""
+                note = f"📌 移動停利紀律：不設獲利上限，以波段高點 -3.2×ATR 控管（ATR14={swing_plan['atr14']:.2f}{ma60_str}）"
+                note_bg, note_color = "#EBF5FB", "#2C3E50"
+            trade_plan_components.append({
+                "type": "box",
+                "layout": "vertical",
+                "backgroundColor": note_bg,
+                "cornerRadius": "md",
+                "paddingAll": "sm",
+                "margin": "sm",
+                "contents": [_text_component(note, "xs", note_color, "bold" if swing_plan["below_ma60"] else "regular")],
+            })
+            trade_plan_plain += [
+                f"建議進場波段：{entry_range}",
+                f"收盤初始止損：{swing_plan['stop_loss']:,.2f}（-2.8×ATR，ATR14={swing_plan['atr14']:.2f}）",
+                f"第一目標參考：{swing_plan['target_1']:,.2f}（+3.5×ATR）",
+                note,
+            ]
+        else:
+            is_breach = bool(swing_plan["breached_trailing"] or swing_plan["breached_ma60"])
+            status_bg = "#FDEDEC" if is_breach else "#EAFAF1"
+            status_color = "#B03A2E" if is_breach else "#1E8449"
+            trade_plan_components.append({
+                "type": "box",
+                "layout": "vertical",
+                "backgroundColor": status_bg,
+                "cornerRadius": "md",
+                "paddingAll": "sm",
+                "margin": "sm",
+                "contents": [_text_component(swing_plan["defense_status"], "sm", status_color, "bold")],
+            })
+            ma60_text = f"{swing_plan['ma60']:,.2f}" if swing_plan["ma60"] is not None else "無資料"
+            trade_plan_components.append({
+                "type": "box",
+                "layout": "horizontal",
+                "spacing": "sm",
+                "margin": "sm",
+                "contents": [
+                    _metric_box("移動停利防守", f"{swing_plan['trailing_stop']:,.2f}", "#C0392B", "-3.2×ATR"),
+                    _metric_box("季線 MA60", ma60_text, "#1F618D", "趨勢生命線"),
+                    _metric_box("日波動 ATR14", f"{swing_plan['atr14']:.2f}", "#566573", f"20日高 {swing_plan['anchor_high']:,.1f}"),
+                ],
+            })
+            trade_plan_plain += [
+                swing_plan["defense_status"],
+                f"移動停利防守：{swing_plan['trailing_stop']:,.2f}（近20日高 {swing_plan['anchor_high']:,.2f} - 3.2×ATR）",
+                f"季線生命線 MA60：{ma60_text}｜ATR14：{swing_plan['atr14']:.2f}",
+            ]
 
     body = [
         _text_component(f"總分：{total}　訊號：{signal}", "lg", "#C0392B" if signal in ("偏空", "強勢偏空") else "#2C3E50", "bold"),
@@ -299,6 +392,7 @@ def format_market_analysis(data: dict, position: str | None = None) -> dict:
                 _text_component(recommendation["action"] + "：" + recommendation["reason"], "sm", "#B9770E"),
             ] if recommendation else [])
         ),
+        *trade_plan_components,
         _text_component(
             f"資料覆蓋率：{completeness}（排除不適用項目；適用權重 {applicable_weight}）",
             "xs", "#777777"
@@ -408,6 +502,7 @@ def format_market_analysis(data: dict, position: str | None = None) -> dict:
             [recommendation["reason"]]
             if recommendation else []
         ),
+        *trade_plan_plain,
         f"資料覆蓋率：{completeness}（排除不適用項目；適用權重 {applicable_weight}）",
         "分析項目｜分數｜分析結果",
     ]
