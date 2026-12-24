@@ -1,14 +1,22 @@
 """Institutional flow adapter for Taiwan listed equities via FinMind."""
 from __future__ import annotations
 from datetime import date, timedelta
+import re
 import requests
+
+_TW_CHIPS_CODE_RE = re.compile(r"^\d{4,6}[A-Z]?$")
 
 
 def fetch_stock_chips(stock_id: str, token: str = "") -> dict:
-    if not (stock_id.isdigit() and 4 <= len(stock_id) <= 6):
+    clean_id = str(stock_id or "").strip().upper()
+    if clean_id.endswith(".TWO"):
+        clean_id = clean_id[:-4]
+    elif clean_id.endswith(".TW"):
+        clean_id = clean_id[:-3]
+    if not _TW_CHIPS_CODE_RE.fullmatch(clean_id):
         return {"available": False, "reason": "目前只有台股法人資料來源"}
     params = {"dataset": "TaiwanStockInstitutionalInvestorsBuySell",
-              "data_id": stock_id, "start_date": (date.today()-timedelta(days=45)).isoformat()}
+              "data_id": clean_id, "start_date": (date.today()-timedelta(days=45)).isoformat()}
     if token:
         params["token"] = token
     try:

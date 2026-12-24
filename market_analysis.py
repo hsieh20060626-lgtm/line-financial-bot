@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import math
+import threading
 from datetime import datetime, timezone
 
 from indicators import analyze_technical_indicators
@@ -14,14 +15,18 @@ from market_score import calculate_market_score
 from ai_analysis import explain_analysis
 
 _CACHE = {}
+_CACHE_LOCK = threading.Lock()
 _CACHE_TTL = 300
+_CACHE_MAX_ITEMS = 200
 
 
 def run_market_analysis(user_symbol: str) -> dict:
     cache_key = user_symbol.strip().upper()
-    cached = _CACHE.get(cache_key)
-    if cached and (datetime.now(timezone.utc) - cached['cached_at']).total_seconds() < _CACHE_TTL:
-        return cached['payload']
+    now = datetime.now(timezone.utc)
+    with _CACHE_LOCK:
+        cached = _CACHE.get(cache_key)
+        if cached and (now - cached["cached_at"]).total_seconds() < _CACHE_TTL:
+            return cached["payload"]
 
     market_data = fetch_daily_history(user_symbol, period="2y")
     ticker, market = market_data["symbol"], market_data["market"]
@@ -72,7 +77,19 @@ def run_market_analysis(user_symbol: str) -> dict:
         technical, fundamental, chips, benchmarks, news_items,
         news_score=payload["ai"].get("news_score"), market_type=market
     )
-    _CACHE[cache_key] = {"cached_at": datetime.now(timezone.utc), "payload": payload}
+    stored_at = datetime.now(timezone.utc)
+    with _CACHE_LOCK:
+        if len(_CACHE) >= _CACHE_MAX_ITEMS:
+            expired = [
+                k for k, entry in _CACHE.items()
+                if (stored_at - entry["cached_at"]).total_seconds() >= _CACHE_TTL
+            ]
+            for old_key in expired:
+                _CACHE.pop(old_key, None)
+            while len(_CACHE) >= _CACHE_MAX_ITEMS:
+                oldest = min(_CACHE, key=lambda k: _CACHE[k]["cached_at"])
+                _CACHE.pop(oldest, None)
+        _CACHE[cache_key] = {"cached_at": stored_at, "payload": payload}
     return payload
 
 
@@ -274,7 +291,7 @@ def format_market_analysis(data: dict, position: str | None = None) -> dict:
             [
                 _section_title("操作建議評分｜尚未持有"),
                 _text_component("主要判斷： " + recommendation["action"], "md", "#2C3E50", "bold"),
-                *[_text_component(f"{name}：{value} 分", "sm") for name, value in recommendation["scores"].items()],
+                _recommendation_score_component(recommendation["scores"]),
                 _text_component(recommendation["reason"], "xs", "#777777"),
             ] if recommendation and recommendation["scores"] else
             ([
@@ -387,7 +404,7 @@ def format_market_analysis(data: dict, position: str | None = None) -> dict:
             [recommendation["reason"]]
             if recommendation and recommendation["position"] == "held" else
             [f"操作建議（尚未持有）：{recommendation['action']}"] +
-            [f"{name}：{value} 分" for name, value in recommendation["scores"].items()] +
+            ["｜".join(f"{name}：{value} 分" for name, value in recommendation["scores"].items())] +
             [recommendation["reason"]]
             if recommendation else []
         ),
@@ -404,9 +421,10 @@ def format_market_analysis(data: dict, position: str | None = None) -> dict:
     plain_lines += [
         f'日週線：日 K {daily.get("trend", "未提供")}；週 K {weekly.get("trend", "未提供")}',
         "AI 解讀：" + ai_text,
-        "※ 美股籌碼面使用量價代理指標，不代表機構持倉或即時法人買賣超。",
-        "※ 本分析為規則化研究輔助，不構成投資建議；評分未經歷史回測，不代表未來報酬。",
     ]
+    if data["market"] != "TW":
+        plain_lines.append("※ 美股籌碼面使用量價代理指標，不代表機構持倉或即時法人買賣超。")
+    plain_lines.append("※ 本分析為規則化研究輔助，不構成投資建議；評分未經歷史回測，不代表未來報酬。")
     return {
         "bubble": bubble,
         "alt": f"川投顧市場訊號分析 {symbol}，總分 {total}，訊號 {signal}",

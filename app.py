@@ -14,7 +14,7 @@ import requests
 import yfinance as yf
 import pandas as pd
 
-from shared_cache import get_cached, set_cached
+from shared_cache import get_cached, set_cached, yahoo_failure_ttl
 from flask import Flask, request, abort
 
 from linebot.v3 import WebhookHandler
@@ -32,6 +32,7 @@ from linebot.v3.messaging import (
     QuickReply,
     QuickReplyItem,
     MessageAction,
+    PostbackAction,
 )
 from linebot.v3.webhooks import MessageEvent, TextMessageContent, PostbackEvent
 
@@ -59,10 +60,14 @@ def require_env(name):
     return value
 
 
+from dotenv import load_dotenv
+
+load_dotenv()
+
 LINE_CHANNEL_ACCESS_TOKEN = require_env("LINE_CHANNEL_ACCESS_TOKEN")
 LINE_CHANNEL_SECRET = require_env("LINE_CHANNEL_SECRET")
 FINMIND_TOKEN = os.getenv("FINMIND_TOKEN", "")
-# 新聞推播：CRON_SECRET 是排程呼叫 /push_news 時的密碼；NEWS_USER_IDS 是收新聞的人（逗號分隔）
+# 新聞推播：CRON_SECRET 是排程呼叫 /push_news 時的密碼（收件名單由 Google 試算表讀取）
 CRON_SECRET = os.getenv("CRON_SECRET", "")
 # 管理員 LINE User ID：只允許此帳號透過 LINE 指令發送公告
 ADMIN_USER_ID = os.getenv("ADMIN_USER_ID", "").strip()
@@ -110,9 +115,10 @@ def fetch_history(symbol, ttl=300, **kwargs):
     try:
         hist = yf.Ticker(symbol).history(auto_adjust=False, timeout=10, **kwargs)
     except Exception as exc:
-        logger.warning("Yahoo 歷史行情查詢失敗 (%s)：%s", symbol, type(exc).__name__)
+        cooldown = yahoo_failure_ttl(exc, transient_ttl=60)
+        logger.warning("Yahoo 歷史行情查詢失敗 (%s, cooldown=%ss)：%s", symbol, int(cooldown), type(exc).__name__)
         hist = pd.DataFrame()
-        cache_set(key, hist, ttl=60)
+        cache_set(key, hist, ttl=cooldown)
         return hist
 
     if hist.empty or "Close" not in hist.columns:
@@ -138,17 +144,19 @@ def fetch_asset_history(symbol, **kwargs):
 
 
 def get_info(symbol):
-    """取得公司資訊；與 AI 基本面共用快取，失敗結果短暫快取避免連續請求。"""
+    """取得公司資訊；與 AI 基本面共用快取，失敗結果依錯誤類型退避快取避免連續請求。"""
     key = ("info", symbol)
     found, info = get_cached(key, 3600)
     if found:
         return info
+    cooldown = 60
     try:
         info = yf.Ticker(symbol).info or {}
     except Exception as exc:
-        logger.warning("Yahoo 公司資訊查詢失敗 (%s)：%s", symbol, type(exc).__name__)
+        cooldown = yahoo_failure_ttl(exc, transient_ttl=60)
+        logger.warning("Yahoo 公司資訊查詢失敗 (%s, cooldown=%ss)：%s", symbol, int(cooldown), type(exc).__name__)
         info = {}
-    cache_set(key, info, ttl=3600 if info else 60)
+    cache_set(key, info, ttl=3600 if info else cooldown)
     return info
 
 
@@ -158,12 +166,14 @@ def get_quarterly(symbol):
     found, data = get_cached(key, 6 * 3600)
     if found:
         return data
+    cooldown = 120
     try:
         data = yf.Ticker(symbol).quarterly_income_stmt
     except Exception as exc:
-        logger.warning("取得季度財報失敗 (%s)：%s", symbol, type(exc).__name__)
+        cooldown = yahoo_failure_ttl(exc, transient_ttl=120)
+        logger.warning("取得季度財報失敗 (%s, cooldown=%ss)：%s", symbol, int(cooldown), type(exc).__name__)
         data = None
-    cache_set(key, data, ttl=6 * 3600 if data is not None and not data.empty else 120)
+    cache_set(key, data, ttl=6 * 3600 if data is not None and not data.empty else cooldown)
     return data
 
 
@@ -186,7 +196,6 @@ _TW_STOCK_NAME_ALIASES = {
     "陽明": "2609", "中鋼": "2002", "南亞": "1303",
     "台塑": "1301", "台泥": "1101", "中華電": "2412",
 }
-_tw_name_cache = {}
 
 
 def resolve_tw_stock_code(name):
@@ -195,13 +204,16 @@ def resolve_tw_stock_code(name):
     if not query or is_tw_code(query):
         return query.upper() if is_tw_code(query) else None
 
-    cache_key = query.casefold()
     known_code = _TW_STOCK_NAME_ALIASES.get(query)
     if known_code:
         return known_code
-    if cache_key in _tw_name_cache:
-        return _tw_name_cache[cache_key]
 
+    cache_key = ("tw_name_search", query.casefold())
+    found, cached = get_cached(cache_key, 600)
+    if found:
+        return cached
+
+    cooldown = 120
     try:
         search = yf.Search(query, max_results=10, news_count=0, timeout=8)
         quotes = getattr(search, "quotes", []) or []
@@ -242,17 +254,13 @@ def resolve_tw_stock_code(name):
         else:
             resolved = None
     except Exception as exc:
-        logger.warning("台股名稱搜尋失敗 (%s)：%s", query, exc)
+        cooldown = yahoo_failure_ttl(exc, transient_ttl=120)
+        logger.warning("台股名稱搜尋失敗 (%s, cooldown=%ss)：%s", query, int(cooldown), type(exc).__name__)
         resolved = None
 
-    # 快取成功與失敗結果 10 分鐘，降低 Yahoo 搜尋頻率。
-    _tw_name_cache[cache_key] = resolved
-    if len(_tw_name_cache) > 300:
-        _tw_name_cache.clear()
+    # 成功快取 10 分鐘，失敗依錯誤類型短暫快取，避免永久鎖住查不到的名稱。
+    cache_set(cache_key, resolved, ttl=600 if resolved else cooldown)
     return resolved
-
-
-_resolved = {}
 
 
 def normalize_ticker(symbol):
@@ -264,18 +272,21 @@ def normalize_ticker(symbol):
     if not is_tw_code(symbol):
         return symbol
 
-    if symbol in _resolved:
-        return _resolved[symbol]
+    cache_key = ("resolved_symbol", symbol)
+    found, cached = get_cached(cache_key, 3600)
+    if found and isinstance(cached, tuple) and cached:
+        return cached[0]
 
     for suffix in (".TW", ".TWO"):
         candidate = symbol + suffix
         try:
             if not fetch_history(candidate, period="5d").empty:
-                _resolved[symbol] = candidate
+                cache_set(cache_key, (candidate, "TW"), ttl=3600)
                 return candidate
         except Exception:
             continue
 
+    cache_set(cache_key, (symbol + ".TW", "TW"), ttl=60)
     return symbol + ".TW"  # 都查不到時沿用原本行為，由後續流程回報查無資料
 
 
@@ -709,7 +720,7 @@ def quote_card(target, hist):
     return make_card(card_title(target, change), "今日漲跌幅", color, rows, footer)
 
 
-def build_history_chart_url(hist, series_label="收盤價"):
+def build_history_chart_url(hist, series_label="收盤價", decimals=2):
     """將歷史收盤價、指數或匯率轉成 LINE Flex 可載入的走勢圖圖片網址。"""
     if hist is None or hist.empty or "Close" not in hist.columns:
         return None
@@ -717,6 +728,8 @@ def build_history_chart_url(hist, series_label="收盤價"):
     points = hist.dropna(subset=["Close"])
     if points.empty:
         return None
+
+    decimals = max(0, min(int(decimals), 6))
 
     # 依整段時間跨度決定 X 軸日期格式，避免跨年度時只顯示月/日而重複。
     # 一年內顯示月/日；1～6 年顯示年/月；超過 6 年只顯示年份。
@@ -743,7 +756,7 @@ def build_history_chart_url(hist, series_label="收盤價"):
             labels.append(timestamp.strftime("%Y" if use_year_only else ("%Y/%m" if use_year_month else "%m/%d")))
         except AttributeError:
             labels.append(str(timestamp)[:4] if use_year_only else (str(timestamp)[:7].replace("-", "/") if use_year_month else str(timestamp)[:10]))
-        values.append(round(float(row["Close"]), 2))
+        values.append(round(float(row["Close"]), decimals))
 
     # 以完整查詢區間的實際股價計算 Y 軸範圍，避免 Chart.js 自動刻度出現負數。
     # 股票價格不會低於 0；短區間仍保留適度上下留白，不強制所有圖表從 0 起跳。
@@ -751,9 +764,10 @@ def build_history_chart_url(hist, series_label="收盤價"):
     price_min = min(all_prices)
     price_max = max(all_prices)
     price_range = price_max - price_min
-    y_padding = price_range * 0.08 if price_range > 0 else max(abs(price_max) * 0.08, 1)
-    y_min = max(0, price_min - y_padding)
-    y_max = price_max + y_padding
+    min_pad = 10 ** (-decimals) if decimals > 0 else 1
+    y_padding = price_range * 0.08 if price_range > 0 else max(abs(price_max) * 0.08, min_pad)
+    y_min = round(max(0.0, price_min - y_padding), decimals + 1)
+    y_max = round(price_max + y_padding, decimals + 1)
 
     chart_config = {
         "type": "line",
@@ -857,7 +871,7 @@ def period_card(target, hist, subtitle):
     chart_url = None
     if not target["is_asset"] or target["kind"] in ("index", "fx"):
         series_label = "匯率" if is_fx else ("指數點位" if target["kind"] == "index" else "收盤價")
-        chart_url = build_history_chart_url(hist, series_label=series_label)
+        chart_url = build_history_chart_url(hist, series_label=series_label, decimals=d)
     return make_card(
         card_title(target, change),
         subtitle,
@@ -950,7 +964,7 @@ def help_text():
 1. 股票代碼或台股中文名稱都能直接輸入查詢。
 2. 個股指令支援中文名稱，例如 籌碼 聯發科、本益比 台積電。
 3. 查詢個股資訊時，指令與標的之間記得加空格。
-3. 不知道怎麼使用時，輸入 功能說明 即可查看本指南。
+4. 不知道怎麼使用時，輸入 功能說明 即可查看本指南。
 
 📝 9. 客戶回饋
 ・輸入「回饋」後，依提示輸入建議內容。
@@ -1147,6 +1161,8 @@ def query_custom_period(token, start_date, end_date):
             return "這個日期區間沒有查到股價資料。"
 
         return period_card(target, hist, f"自訂區間：{start} 至 {end}")
+    except ValueError as exc:
+        return str(exc)
     except Exception as exc:
         logger.exception("自訂區間查詢錯誤")
         return f"歷史股價查詢失敗：{type(exc).__name__}"
@@ -1726,11 +1742,15 @@ def streak_color(streak):
 # 10.5 財經新聞推播（新聞內容在 news.py）
 # ==================================================
 
+class LineQuotaExceededError(RuntimeError):
+    """Raised when LINE Messaging API returns HTTP 429 (monthly push limit reached)."""
+
+
 def push_news():
-    """把今日新聞推播給 NEWS_USER_IDS 裡的所有人，回傳結果說明文字。"""
+    """把今日新聞推播給 Google 試算表中的有效客戶，回傳結果說明文字。"""
     recipients = news_recipients()
     if not recipients:
-        return "沒有設定 NEWS_USER_IDS，未推播。"
+        return "客戶名單目前沒有有效 UID，未推播。"
 
     items = fetch_news()
     if not items:
@@ -1741,7 +1761,18 @@ def push_news():
     with ApiClient(configuration) as api_client:
         api = MessagingApi(api_client)
         for i in range(0, len(recipients), 500):
-            api.multicast(MulticastRequest(to=recipients[i:i + 500], messages=[message]))
+            try:
+                api.multicast(MulticastRequest(to=recipients[i:i + 500], messages=[message]))
+            except Exception as exc:
+                status = getattr(exc, "status", None)
+                if status is None:
+                    status = getattr(exc, "status_code", None)
+                if status == 429:
+                    logger.warning("LINE 新聞推播已達本月額度上限（HTTP 429），已中止剩餘批次")
+                    raise LineQuotaExceededError(
+                        "LINE 官方帳號本月推播額度已達上限（HTTP 429），本次新聞未推播。"
+                    ) from None
+                raise
 
     return f"已推播 {len(items)} 則新聞給 {len(recipients)} 位。"
 
@@ -1826,7 +1857,7 @@ def handle_command(text, user_id=None):
             build_quick([("返回管理員選單", "管理員")])
         )
 
-    # 管理員客戶管理：所有操作均再次驗證管理員身分。
+    # 管理員客戶管理：所有操作均再次驗證管理員身分，畫面僅顯示 LINE 名稱不暴露 UID。
     customer_page = re.fullmatch(r"客戶管理(?:\s+(\d+))?", text)
     customer_blocked_page = re.fullmatch(r"停用名單(?:\s+(\d+))?", text)
     customer_disable = re.fullmatch(r"客戶停用確認\s+(U[A-Za-z0-9]{9,})", text)
@@ -1841,12 +1872,24 @@ def handle_command(text, user_id=None):
             from google_sheet_registry import list_customers, delete_customer, restore_customer
             if customer_disable:
                 uid = customer_disable.group(1)
-                return (f"⚠️ 確認停用客戶？\nUID：{uid}\n停用後會從有效名單及公告推播移除，且不會因再次傳訊而自動恢復。",
-                        build_quick([("確認停用", f"確認停用客戶 {uid}"), ("取消", "客戶管理")]))
+                safe_name = get_line_display_name(uid) or "無法取得名稱"
+                return (
+                    f"⚠️ 確認停用這位客戶？\n客戶名稱：{safe_name}\n停用後會從有效名單及公告推播移除，且不會因再次傳訊而自動恢復。",
+                    [
+                        QuickReplyItem(action=PostbackAction(label="確認停用", data=f"adm|disable_ok|{uid}", display_text="確認停用")),
+                        QuickReplyItem(action=MessageAction(label="取消", text="客戶管理")),
+                    ],
+                )
             if customer_restore:
                 uid = customer_restore.group(1)
-                return (f"確認恢復這位客戶？\nUID：{uid}\n恢復後會重新加入有效名單及公告推播。",
-                        build_quick([("確認恢復", f"確認恢復客戶 {uid}"), ("取消", "停用名單")]))
+                safe_name = get_line_display_name(uid) or "無法取得名稱"
+                return (
+                    f"確認恢復這位客戶？\n客戶名稱：{safe_name}\n恢復後會重新加入有效名單及公告推播。",
+                    [
+                        QuickReplyItem(action=PostbackAction(label="確認恢復", data=f"adm|restore_ok|{uid}", display_text="確認恢復")),
+                        QuickReplyItem(action=MessageAction(label="取消", text="停用名單")),
+                    ],
+                )
             if customer_delete_confirm:
                 delete_customer(customer_delete_confirm.group(1))
                 return "✅ 客戶已停用，已從有效客戶及公告推播名單移除。", build_quick([
@@ -1866,26 +1909,40 @@ def handle_command(text, user_id=None):
             page = min(page, total_pages)
             shown = records[(page - 1) * page_size:page * page_size]
             lines = [f"{'⛔ 已停用客戶' if blocked_view else '👥 有效客戶名單'}｜共 {len(records)} 位｜第 {page}/{total_pages} 頁"]
-            actions = []
+            quick_items = []
             # 每頁最多 8 位，平行取得 LINE 顯示名稱；失敗時不影響名單及管理操作。
             with ThreadPoolExecutor(max_workers=4) as executor:
                 display_names = list(executor.map(get_line_display_name, shown))
             for offset, (uid, display_name) in enumerate(
                     zip(shown, display_names), start=(page - 1) * page_size + 1):
                 safe_name = display_name or "無法取得名稱"
-                lines.append(f"{offset}. {safe_name}｜{uid[:5]}...{uid[-5:]}")
+                lines.append(f"{offset}. {safe_name}")
                 label = f"恢復 {offset}" if blocked_view else f"停用 {offset}"
-                command_text = f"客戶恢復確認 {uid}" if blocked_view else f"客戶停用確認 {uid}"
-                actions.append((label, command_text))
+                postback_data = f"adm|restore_ask|{uid}" if blocked_view else f"adm|disable_ask|{uid}"
+                quick_items.append(
+                    QuickReplyItem(
+                        action=PostbackAction(label=label[:20], data=postback_data, display_text=label)
+                    )
+                )
             if not shown:
                 lines.append("目前沒有客戶資料。")
             if page > 1:
-                actions.append(("上一頁", f"{'停用名單' if blocked_view else '客戶管理'} {page - 1}"))
+                quick_items.append(
+                    QuickReplyItem(action=MessageAction(label="上一頁", text=f"{'停用名單' if blocked_view else '客戶管理'} {page - 1}"))
+                )
             if page < total_pages:
-                actions.append(("下一頁", f"{'停用名單' if blocked_view else '客戶管理'} {page + 1}"))
-            actions.append(("查看停用名單" if not blocked_view else "返回有效名單",
-                            "停用名單" if not blocked_view else "客戶管理"))
-            return "\n".join(lines), build_quick(actions[:13])
+                quick_items.append(
+                    QuickReplyItem(action=MessageAction(label="下一頁", text=f"{'停用名單' if blocked_view else '客戶管理'} {page + 1}"))
+                )
+            quick_items.append(
+                QuickReplyItem(
+                    action=MessageAction(
+                        label="查看停用名單" if not blocked_view else "返回有效名單",
+                        text="停用名單" if not blocked_view else "客戶管理",
+                    )
+                )
+            )
+            return "\n".join(lines), quick_items[:13]
         except Exception as exc:
             logger.exception("管理員客戶管理操作失敗")
             return f"客戶管理操作失敗：{type(exc).__name__}，請稍後再試。", default_quick
@@ -2271,14 +2328,39 @@ def home():
     return "川投顧 LINE Bot is running."
 
 
+def _is_valid_cron_request():
+    """優先驗證 X-Cron-Secret 或 Authorization Bearer Header，減少密鑰出現在存取日誌。
+
+    為相容既有排程，仍暫時支援 ?key= 查詢參數，但會記錄提醒建議改用 Header。
+    """
+    if not CRON_SECRET:
+        return False
+
+    header_key = (request.headers.get("X-Cron-Secret") or "").strip()
+    if not header_key:
+        auth = (request.headers.get("Authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            header_key = auth[7:].strip()
+
+    if header_key:
+        return hmac.compare_digest(header_key.encode("utf-8"), CRON_SECRET.encode("utf-8"))
+
+    query_key = request.args.get("key", "")
+    if query_key and hmac.compare_digest(query_key.encode("utf-8"), CRON_SECRET.encode("utf-8")):
+        logger.warning("排程端點仍使用 URL 查詢參數傳遞 CRON_SECRET，建議改為 X-Cron-Secret Header")
+        return True
+    return False
+
+
 @app.route("/push_news", methods=["GET", "POST"])
 def push_news_route():
-    """給排程（例如 cron-job.org）每天早上呼叫：/push_news?key=你的CRON_SECRET"""
-    key = request.args.get("key", "")
-    if not CRON_SECRET or not hmac.compare_digest(key.encode("utf-8"), CRON_SECRET.encode("utf-8")):
+    """給排程（例如 cron-job.org）每天早上呼叫；建議以 X-Cron-Secret Header 傳遞 CRON_SECRET。"""
+    if not _is_valid_cron_request():
         abort(403)
     try:
         return push_news()
+    except LineQuotaExceededError as exc:
+        return str(exc), 429
     except Exception:
         logger.exception("新聞推播失敗")
         abort(500)
@@ -2287,8 +2369,7 @@ def push_news_route():
 @app.route("/test_customer_list", methods=["GET"])
 def test_customer_list_route():
     """管理者唯讀測試：只回報有效 UID 數量，不顯示 UID、不發送訊息。"""
-    key = request.args.get("key", "")
-    if not CRON_SECRET or not hmac.compare_digest(key.encode("utf-8"), CRON_SECRET.encode("utf-8")):
+    if not _is_valid_cron_request():
         abort(403)
 
     try:
@@ -2312,8 +2393,7 @@ def test_customer_list_route():
 @app.route("/test_announcement_dedupe", methods=["GET"])
 def test_announcement_dedupe_route():
     """管理者防重複測試：只寫入測試紀錄，不讀取客戶名單、不發送 LINE 訊息。"""
-    key = request.args.get("key", "")
-    if not CRON_SECRET or not hmac.compare_digest(key.encode("utf-8"), CRON_SECRET.encode("utf-8")):
+    if not _is_valid_cron_request():
         abort(403)
 
     try:
@@ -2541,14 +2621,58 @@ def _process_message_event(event):
         record_usage(user_id, user_text)
 
 
-def handle_postback_data(data, picked):
+def handle_postback_data(data, picked, user_id=None):
     """
-    處理日期選擇器的回傳資料。回傳 (內容, 快速選單, 要記錄的文字或 None)。
-    cs|代碼        ：使用者選好開始日期 -> 顯示選結束日期的卡片
-    ce|代碼|開始日 ：使用者選好結束日期 -> 查詢並回覆
+    處理日期選擇器與管理員按鈕的回傳資料。回傳 (內容, 快速選單, 要記錄的文字或 None)。
+    cs|代碼          ：使用者選好開始日期 -> 顯示選結束日期的卡片
+    ce|代碼|開始日   ：使用者選好結束日期 -> 查詢並回覆
+    adm|動作|UID     ：管理員停用／恢復客戶確認流程（僅限 ADMIN_USER_ID）
     """
     default_quick = quick_reply_items()
     parts = (data or "").split("|")
+
+    if len(parts) == 3 and parts[0] == "adm":
+        if not ADMIN_USER_ID or not user_id or not hmac.compare_digest(user_id, ADMIN_USER_ID):
+            return "此操作僅限管理員使用。", default_quick, None
+        sub_action, uid = parts[1], parts[2]
+        if not re.fullmatch(r"U[A-Za-z0-9]{9,}", uid):
+            return "客戶資料格式不正確，請重新開啟客戶管理。", default_quick, None
+        try:
+            from google_sheet_registry import delete_customer, restore_customer
+
+            safe_name = get_line_display_name(uid) or "無法取得名稱"
+            if sub_action == "disable_ask":
+                return (
+                    f"⚠️ 確認停用這位客戶？\n客戶名稱：{safe_name}\n停用後會從有效名單及公告推播移除，且不會因再次傳訊而自動恢復。",
+                    [
+                        QuickReplyItem(action=PostbackAction(label="確認停用", data=f"adm|disable_ok|{uid}", display_text="確認停用")),
+                        QuickReplyItem(action=MessageAction(label="取消", text="客戶管理")),
+                    ],
+                    None,
+                )
+            if sub_action == "restore_ask":
+                return (
+                    f"確認恢復這位客戶？\n客戶名稱：{safe_name}\n恢復後會重新加入有效名單及公告推播。",
+                    [
+                        QuickReplyItem(action=PostbackAction(label="確認恢復", data=f"adm|restore_ok|{uid}", display_text="確認恢復")),
+                        QuickReplyItem(action=MessageAction(label="取消", text="停用名單")),
+                    ],
+                    None,
+                )
+            if sub_action == "disable_ok":
+                delete_customer(uid)
+                return "✅ 客戶已停用，已從有效客戶及公告推播名單移除。", build_quick([
+                    ("客戶名單", "客戶管理"), ("停用名單", "停用名單"),
+                ]), None
+            if sub_action == "restore_ok":
+                restore_customer(uid)
+                return "✅ 客戶已恢復，已重新加入有效客戶及公告推播名單。", build_quick([
+                    ("客戶名單", "客戶管理"), ("停用名單", "停用名單"),
+                ]), None
+        except Exception as exc:
+            logger.exception("管理員 Postback 客戶管理操作失敗")
+            return f"客戶管理操作失敗：{type(exc).__name__}，請稍後再試。", default_quick, None
+        return "這個操作已經失效，請重新輸入「管理員」。", default_quick, None
 
     if not picked or len(parts) < 2 or not valid_target(parts[1]):
         return "這個操作已經失效，請重新輸入「選單」。", default_quick, None
@@ -2587,16 +2711,19 @@ def _process_postback_event(event):
         logger.warning("忽略重複 LINE Postback 事件")
         return
     user_id = getattr(event.source, "user_id", None)
-    if _is_blocked_for_service(user_id):
+    data = event.postback.data or ""
+    is_admin = bool(
+        user_id and ADMIN_USER_ID and hmac.compare_digest(user_id, ADMIN_USER_ID)
+    )
+    if _is_blocked_for_service(user_id) and not (is_admin and data.startswith("adm|")):
         logger.info("停用客戶 Postback 已略過，未提供一般服務")
         return
     if user_id:
         _executor.submit(register_customer, user_id)
-    data = event.postback.data or ""
     picked = (event.postback.params or {}).get("date")
     log_text = None
     try:
-        future = _executor.submit(handle_postback_data, data, picked)
+        future = _executor.submit(handle_postback_data, data, picked, user_id=user_id)
         try:
             content, quick, log_text = future.result(timeout=REPLY_DEADLINE)
         except FutureTimeout:
