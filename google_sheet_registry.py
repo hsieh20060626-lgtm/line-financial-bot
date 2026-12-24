@@ -19,14 +19,21 @@ _BLOCK_STATUS_CACHE_TTL = 24 * 60 * 60
 _block_status_cache = {}
 _block_status_cache_lock = threading.Lock()
 
+# 已驗證存在於試算表的 UID 快取 12 小時，避免同一使用者連傳訊息時每則都打 Apps Script。
+_REGISTERED_CACHE_TTL = 12 * 60 * 60
+_registered_cache = {}
+_registered_cache_lock = threading.Lock()
+
 
 def invalidate_customer_block_cache(user_id):
     """管理員停用／恢復客戶成功後，立即清除該 UID 的本程序快取。"""
     if not isinstance(user_id, str):
         return
+    uid = user_id.strip()
     with _block_status_cache_lock:
-        _block_status_cache.pop(user_id.strip(), None)
-
+        _block_status_cache.pop(uid, None)
+    with _registered_cache_lock:
+        _registered_cache.pop(uid, None)
 
 
 def _endpoint():
@@ -49,10 +56,20 @@ def register_customer(user_id, session=None):
     if not isinstance(user_id, str) or not user_id.strip():
         return False
 
+    uid = user_id.strip()
+    if session is None:
+        now = time.monotonic()
+        with _registered_cache_lock:
+            cached_at = _registered_cache.get(uid)
+            if cached_at is not None and now - cached_at < _REGISTERED_CACHE_TTL:
+                return True
+            if cached_at is not None:
+                _registered_cache.pop(uid, None)
+
     # Prepare configuration once. Missing settings are not transient and should not be retried.
     try:
         endpoint = _endpoint()
-        payload_data = _api_payload({"action": "add", "userId": user_id.strip()})
+        payload_data = _api_payload({"action": "add", "userId": uid})
     except RuntimeError as exc:
         logger.warning("Google 試算表客戶名單設定錯誤：%s", type(exc).__name__)
         return False
@@ -86,6 +103,17 @@ def register_customer(user_id, session=None):
                 logger.info("Google 試算表客戶名單新增並驗證成功")
             else:
                 logger.info("Google 試算表客戶 UID 已存在，讀取驗證成功")
+            if session is None:
+                now = time.monotonic()
+                with _registered_cache_lock:
+                    if len(_registered_cache) > 5000:
+                        cutoff = now - _REGISTERED_CACHE_TTL
+                        for key, created_at in list(_registered_cache.items()):
+                            if created_at < cutoff:
+                                _registered_cache.pop(key, None)
+                        if len(_registered_cache) > 5000:
+                            _registered_cache.clear()
+                    _registered_cache[uid] = now
             return True
 
         except requests.HTTPError as exc:
@@ -204,9 +232,10 @@ def is_customer_blocked(user_id, session=None):
             if cached:
                 _block_status_cache.pop(uid, None)
 
-    # 沿用既有 Apps Script API，一次讀取名單後判斷 UID。
+    # 沿用既有 Apps Script API，一次讀取名單後判斷並批次寫入快取，降低後續查詢量。
     data = list_customers(session=session)
-    blocked = uid in set(data["blocked_customers"])
+    blocked_set = set(data["blocked_customers"])
+    blocked = uid in blocked_set
 
     if session is None:
         with _block_status_cache_lock:
@@ -218,6 +247,10 @@ def is_customer_blocked(user_id, session=None):
                         _block_status_cache.pop(key, None)
                 if len(_block_status_cache) > 5000:
                     _block_status_cache.clear()
+            for active_uid in data["customers"]:
+                _block_status_cache[active_uid] = (now, False)
+            for blocked_uid in blocked_set:
+                _block_status_cache[blocked_uid] = (now, True)
             _block_status_cache[uid] = (now, blocked)
 
     return blocked

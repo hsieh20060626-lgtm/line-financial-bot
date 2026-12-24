@@ -5,30 +5,37 @@ from __future__ import annotations
 from typing import Any
 import logging
 import math
+import re
 import yfinance as yf
 
-from shared_cache import get_cached, set_cached
+from shared_cache import get_cached, set_cached, yahoo_failure_ttl
 
 logger = logging.getLogger(__name__)
 _AUTH_BACKOFF_SECONDS = 15 * 60
 _TRANSIENT_BACKOFF_SECONDS = 5 * 60
 
-# Yahoo quoteType is preferred; 0050 is a local fallback when Yahoo omits it.
+# Yahoo quoteType is preferred; Taiwan ETF codes (00xx/00xxx/00xxxx, optional A/B/L/R/U suffix)
+# serve as a local fallback when Yahoo omits quoteType or is rate-limited.
 _KNOWN_TW_ETF_CODES = {"0050"}
+_TW_ETF_CODE_RE = re.compile(r"^00\d{2,4}[A-Z]?$")
 
 
 def _is_known_tw_etf(symbol: str, market: str) -> bool:
     code = str(symbol or "").strip().upper().split(".")[0]
-    return market == "TW" and code in _KNOWN_TW_ETF_CODES
-
+    return market == "TW" and (
+        code in _KNOWN_TW_ETF_CODES or bool(_TW_ETF_CODE_RE.fullmatch(code))
+    )
 
 
 def _yahoo_failure_ttl(exc: Exception) -> int:
     """Use a longer negative-cache window for Yahoo auth/rate-limit failures."""
-    message = str(exc).lower()
-    if any(marker in message for marker in ("invalid crumb", "unauthorized", "http 401", "http 429", "too many requests")):
-        return _AUTH_BACKOFF_SECONDS
-    return _TRANSIENT_BACKOFF_SECONDS
+    return int(
+        yahoo_failure_ttl(
+            exc,
+            auth_ttl=_AUTH_BACKOFF_SECONDS,
+            transient_ttl=_TRANSIENT_BACKOFF_SECONDS,
+        )
+    )
 
 
 def _number(value):

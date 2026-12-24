@@ -41,3 +41,29 @@ def set_cached(key: Any, value: Any, ttl: float | None = None) -> None:
                 oldest = min(_CACHE, key=lambda k: _CACHE[k][0])
                 _CACHE.pop(oldest, None)
         _CACHE[key] = (time.monotonic(), value, ttl)
+
+
+def yahoo_failure_ttl(
+    exc: Exception,
+    auth_ttl: float = 15 * 60,
+    transient_ttl: float = 60,
+) -> float:
+    """Return a longer negative-cache window for Yahoo auth/rate-limit errors."""
+    message = str(exc).lower()
+    if any(
+        marker in message
+        for marker in (
+            "invalid crumb",
+            "unauthorized",
+            "http 401",
+            "http error 401",
+            "401 client error",
+            "http 429",
+            "http error 429",
+            "429 client error",
+            "too many requests",
+        )
+    ):
+        return auth_ttl
+    return transient_ttl
+

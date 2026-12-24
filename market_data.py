@@ -14,7 +14,7 @@ import pandas as pd
 import requests
 import yfinance as yf
 
-from shared_cache import get_cached, set_cached
+from shared_cache import get_cached, set_cached, yahoo_failure_ttl
 
 TW_TZ = timezone(timedelta(hours=8))
 TW_CODE_RE = __import__("re").compile(r"^\d{4,6}[A-Z]?$")
@@ -44,9 +44,10 @@ def normalize_symbol(symbol: str) -> tuple[str, str]:
                 )
                 set_cached(hist_key, frame if frame is not None and not frame.empty else pd.DataFrame(), ttl=_HISTORY_TTL if frame is not None and not frame.empty else _FAILURE_TTL)
             except Exception as exc:
-                logger.warning("Yahoo 股票代碼辨識失敗 (%s)：%s", candidate, type(exc).__name__)
+                ttl = yahoo_failure_ttl(exc, transient_ttl=_FAILURE_TTL)
+                logger.warning("Yahoo 股票代碼辨識失敗 (%s, cooldown=%ss)：%s", candidate, int(ttl), type(exc).__name__)
                 frame = pd.DataFrame()
-                set_cached(hist_key, frame, ttl=_FAILURE_TTL)
+                set_cached(hist_key, frame, ttl=ttl)
         if frame is not None and not frame.empty:
             result = (candidate, "TW")
             set_cached(key, result)
@@ -83,9 +84,10 @@ def fetch_daily_history(symbol: str, period: str = "2y") -> dict[str, Any]:
             )
             set_cached(cache_key, raw if raw is not None and not raw.empty else pd.DataFrame(), ttl=_HISTORY_TTL if raw is not None and not raw.empty else _FAILURE_TTL)
         except Exception as exc:
-            logger.warning("Yahoo 日 K 查詢失敗 (%s)：%s", ticker, type(exc).__name__)
+            ttl = yahoo_failure_ttl(exc, transient_ttl=_FAILURE_TTL)
+            logger.warning("Yahoo 日 K 查詢失敗 (%s, cooldown=%ss)：%s", ticker, int(ttl), type(exc).__name__)
             raw = pd.DataFrame()
-            set_cached(cache_key, raw, ttl=_FAILURE_TTL)
+            set_cached(cache_key, raw, ttl=ttl)
     frame = _clean_history(raw)
     if frame.empty:
         raise ValueError(f"無法取得 {symbol} 的日 K 資料（Yahoo Finance: {ticker}）；請稍後再試。")
@@ -200,9 +202,10 @@ def fetch_benchmarks(market: str) -> dict[str, Any]:
                 )
                 set_cached(key, raw if raw is not None and not raw.empty else pd.DataFrame(), ttl=_HISTORY_TTL if raw is not None and not raw.empty else _FAILURE_TTL)
             except Exception as exc:
-                logger.warning("Yahoo 市場指標查詢失敗 (%s)：%s", ticker, type(exc).__name__)
+                ttl = yahoo_failure_ttl(exc, transient_ttl=_FAILURE_TTL)
+                logger.warning("Yahoo 市場指標查詢失敗 (%s, cooldown=%ss)：%s", ticker, int(ttl), type(exc).__name__)
                 raw = pd.DataFrame()
-                set_cached(key, raw, ttl=_FAILURE_TTL)
+                set_cached(key, raw, ttl=ttl)
         hist = _clean_history(raw)
         if len(hist) >= 2:
             prev, last = float(hist.Close.iloc[-2]), float(hist.Close.iloc[-1])
