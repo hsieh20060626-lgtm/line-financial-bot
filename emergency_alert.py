@@ -245,16 +245,29 @@ def _check_premarket_emergency() -> dict[str, Any]:
     }
 
 
-def _check_close_stop_emergency() -> dict[str, Any]:
+def _check_close_stop_emergency(require_today: bool = False) -> dict[str, Any]:
     try:
-        scan = run_swing_scan()
+        scan = run_swing_scan(force_refresh=True)
     except Exception as exc:
         logger.warning("尾盤緊急停損掃描失敗：%s", type(exc).__name__)
         return {"triggered": False, "triggers": [], "error": type(exc).__name__}
 
+    if require_today and scan.get("as_of") != _today_tw():
+        # Holiday, or no fresh bar yet: never re-alert on yesterday's move.
+        return {
+            "triggered": False,
+            "triggers": [],
+            "as_of": scan.get("as_of"),
+            "benchmark": scan.get("benchmark"),
+            "skipped": "no_fresh_data",
+        }
+
     triggers = []
     bench = scan["benchmark"]
-    if bench["day_ret_pct"] <= -3.0:
+    if bench.get("stale"):
+        # Never alert on a stale 0050 bar (e.g. Yahoo missing today's ETF data).
+        pass
+    elif bench["day_ret_pct"] <= -3.0:
         triggers.append(f"0050 單日重挫 {bench['day_ret_pct']:+.2f}%（收 {bench['close']:.2f}）")
     elif bench["days_below_ma60"] == 2:
         triggers.append(f"0050 連續第 2 日跌破季線 MA60（收 {bench['close']:.2f} < {bench['ma60']:.2f}），大盤轉空警戒")
@@ -268,6 +281,8 @@ def _check_close_stop_emergency() -> dict[str, Any]:
         monitored[item["ticker"]] = item
 
     for item in monitored.values():
+        if item.get("stale"):
+            continue
         crash_limit = -3.5 if item["is_etf"] else -6.0
         if item["day_ret_pct"] <= crash_limit and item["close"] < item["ma20"]:
             triggers.append(
@@ -500,7 +515,10 @@ def check_emergency(
         mode = "all"
 
     premarket = _check_premarket_emergency() if mode in ("premarket", "all") else None
-    close_stop = _check_close_stop_emergency() if mode in ("close_stop", "all") else None
+    close_stop = (
+        _check_close_stop_emergency(require_today=(mode == "close_stop" and not force_report))
+        if mode in ("close_stop", "all") else None
+    )
 
     red_triggered = bool(close_stop and close_stop.get("triggered"))
     yellow_triggered = bool(premarket and premarket.get("triggered"))

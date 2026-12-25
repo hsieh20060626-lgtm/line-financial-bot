@@ -406,3 +406,41 @@ def update_feedback(feedback_id, status, note="", session=None):
     if not isinstance(payload, dict) or payload.get("status") != "success" or payload.get("updated") is not True:
         raise RuntimeError("找不到回饋編號，或更新服務回傳格式錯誤")
     return payload
+
+
+def list_swing_picks(limit=300, session=None):
+    """Read historical swing-scanner pick records from the bound Google spreadsheet."""
+    client = session or requests
+    try:
+        response = client.post(
+            _endpoint(),
+            json=_api_payload({"action": "list_swing_picks", "limit": max(1, min(int(limit), 1000))}),
+            timeout=10,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.RequestException, RuntimeError, ValueError) as exc:
+        raise RuntimeError(f"選股績效讀取失敗：{type(exc).__name__}") from None
+    if not isinstance(payload, dict) or payload.get("status") != "success" or not isinstance(payload.get("records"), list):
+        raise RuntimeError("選股績效服務回傳格式錯誤（請確認 Apps Script 已更新部署）")
+    return payload["records"]
+
+
+def upsert_swing_picks(records, session=None):
+    """Insert or update swing-scanner pick records by pick_id in the bound spreadsheet."""
+    if not isinstance(records, list) or not records:
+        return {"status": "success", "inserted": 0, "updated": 0}
+    client = session or requests
+    try:
+        response = client.post(
+            _endpoint(),
+            json=_api_payload({"action": "upsert_swing_picks", "records": records}),
+            timeout=12,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.RequestException, RuntimeError, ValueError) as exc:
+        raise RuntimeError(f"選股績效寫入失敗：{type(exc).__name__}") from None
+    if not isinstance(payload, dict) or payload.get("status") != "success":
+        raise RuntimeError("選股績效寫入服務回傳格式錯誤（請確認 Apps Script 已更新部署）")
+    return payload

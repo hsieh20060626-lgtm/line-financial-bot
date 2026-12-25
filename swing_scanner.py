@@ -17,6 +17,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import requests
 import ta
 import yfinance as yf
 
@@ -108,6 +109,146 @@ def _download_universe(tickers: list[str]) -> pd.DataFrame:
         return pd.DataFrame()
 
 
+_TWSE_DAILY_URL = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"
+_TWSE_MAX_REPAIR_DATES = 4
+
+
+def _parse_twse_number(value: Any) -> float | None:
+    text = str(value or "").replace(",", "").strip()
+    if not text or text in {"--", "---", "X"}:
+        return None
+    try:
+        number = float(text)
+    except ValueError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _fetch_twse_daily_quotes(date_str: str) -> dict[str, dict[str, float]] | None:
+    """Fetch TWSE official OHLCV for ALL listed stocks/ETFs on one date (YYYYMMDD).
+
+    Returns {} for non-trading days, None on network/format failure. Cached per date.
+    """
+    cache_key = ("twse_daily_quotes", date_str)
+    found, cached = get_cached(cache_key, 12 * 3600)
+    if found:
+        return cached
+    try:
+        resp = requests.get(
+            _TWSE_DAILY_URL,
+            params={"date": date_str, "type": "ALLBUT0999", "response": "json"},
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=8,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+    except Exception as exc:
+        logger.warning("證交所每日行情查詢失敗 (%s)：%s", date_str, type(exc).__name__)
+        set_cached(cache_key, None, ttl=600)
+        return None
+
+    if payload.get("stat") != "OK":
+        # Non-trading day (holiday/weekend) or data not yet published.
+        set_cached(cache_key, {}, ttl=1800)
+        return {}
+
+    quotes: dict[str, dict[str, float]] = {}
+    for table in payload.get("tables") or []:
+        fields = table.get("fields") or []
+        if not fields or fields[0] != "證券代號":
+            continue
+        try:
+            idx = {name: fields.index(name) for name in ("開盤價", "最高價", "最低價", "收盤價", "成交股數")}
+        except ValueError:
+            continue
+        for row in table.get("data") or []:
+            code = str(row[0]).strip()
+            o, h, l, c = (_parse_twse_number(row[idx[k]]) for k in ("開盤價", "最高價", "最低價", "收盤價"))
+            vol = _parse_twse_number(row[idx["成交股數"]]) or 0.0
+            if None in (o, h, l, c) or c <= 0:
+                continue
+            quotes[code] = {"Open": o, "High": h, "Low": l, "Close": c, "Volume": vol}
+    set_cached(cache_key, quotes, ttl=12 * 3600)
+    return quotes
+
+
+def _index_days(df: pd.DataFrame | None) -> set[pd.Timestamp]:
+    if df is None or df.empty:
+        return set()
+    idx = pd.DatetimeIndex(df.index)
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)
+    return set(idx.normalize())
+
+
+def _repair_dates(frames: dict[str, pd.DataFrame], now: datetime | None = None) -> list[pd.Timestamp]:
+    """Recent trading dates that at least one ticker is missing (newest first)."""
+    now = now or datetime.now(TW_TZ)
+    recent: set[pd.Timestamp] = set()
+    for df in frames.values():
+        if df is not None and not df.empty:
+            recent.update(sorted(_index_days(df))[-10:])
+    # Yahoo may lag for every ticker: probe today's date after TWSE publishes (~14:30).
+    if now.weekday() < 5 and (now.hour, now.minute) >= (14, 30):
+        recent.add(pd.Timestamp(now.date()))
+    if not recent:
+        return []
+    cutoff = max(recent) - pd.Timedelta(days=14)
+    candidates = sorted((d for d in recent if d >= cutoff), reverse=True)
+    missing = []
+    for day in candidates:
+        if any(day not in _index_days(df) for df in frames.values()):
+            missing.append(day)
+    return missing[:_TWSE_MAX_REPAIR_DATES]
+
+
+def _repair_with_twse(frames: dict[str, pd.DataFrame], now: datetime | None = None) -> dict[str, pd.DataFrame]:
+    """Fill bars Yahoo is missing using TWSE's official daily quotes (one request per date)."""
+    dates = _repair_dates(frames, now)
+    if not dates:
+        return frames
+    repaired = dict(frames)
+    filled = 0
+    for day in dates:
+        quotes = _fetch_twse_daily_quotes(day.strftime("%Y%m%d"))
+        if not quotes:
+            continue
+        for ticker, df in list(repaired.items()):
+            code = ticker.split(".")[0]
+            quote = quotes.get(code)
+            if quote is None:
+                continue
+            base = df if df is not None else pd.DataFrame()
+            if day in _index_days(base):
+                continue
+            row = pd.DataFrame([quote], index=[day])
+            if not base.empty and base.index.tz is not None:
+                row.index = row.index.tz_localize(base.index.tz)
+            merged = pd.concat([base, row]) if not base.empty else row
+            repaired[ticker] = merged[~merged.index.duplicated(keep="last")].sort_index()
+            filled += 1
+    if filled:
+        logger.info("證交所官方行情補齊 Yahoo 缺漏：%s 筆（日期 %s）", filled, ",".join(d.strftime("%m-%d") for d in dates))
+    return repaired
+
+
+def load_universe_frames(force_refresh: bool = False) -> dict[str, pd.DataFrame]:
+    """Return {ticker: OHLCV} for the full universe, Yahoo batch + TWSE gap repair (cached)."""
+    cache_key = ("tw_swing_universe_frames",)
+    if not force_refresh:
+        found, cached = get_cached(cache_key, _SCAN_CACHE_TTL)
+        if found:
+            return cached
+    all_tickers = list(dict.fromkeys(list(TW_STOCK_NAMES.keys()) + list(TW_ETF_NAMES.keys())))
+    batch = _download_universe(all_tickers)
+    if batch is None or batch.empty:
+        return {}
+    frames = {ticker: _extract_ticker_frame(batch, ticker) for ticker in all_tickers}
+    frames = _repair_with_twse(frames)
+    set_cached(cache_key, frames, ttl=_SCAN_CACHE_TTL)
+    return frames
+
+
 def _analyze_frame(ticker: str, name: str, df: pd.DataFrame, is_etf: bool) -> dict[str, Any] | None:
     if df is None or len(df) < 65:
         return None
@@ -158,6 +299,7 @@ def _analyze_frame(ticker: str, name: str, df: pd.DataFrame, is_etf: bool) -> di
     entry_low = round(max(0.01, max(last_close - 1.5 * atr14, pullback_anchor)), 2)
     entry_high = round(last_close, 2)
     stop_loss = round(max(0.01, last_close - 2.8 * atr14), 2)
+    target_1 = round(last_close + 3.5 * atr14, 2)
     trail_stop = round(max(0.01, max(last_close, high20) - 3.2 * atr14), 2)
     hard_breach_line = round(max(0.01, max(last_close, high20) - 3.5 * atr14), 2)
 
@@ -174,7 +316,7 @@ def _analyze_frame(ticker: str, name: str, df: pd.DataFrame, is_etf: bool) -> di
             weak_reasons.append("剛跌破季線 MA60")
 
     if last_close < trail_stop and last_close < ma20:
-        weak_reasons.append("跌破 3.2×ATR 移動停利")
+        weak_reasons.append("跌破波段防守線（20日高 −3.2×ATR）")
 
     crash_threshold = -3.5 if is_etf else -6.0
     if day_ret_pct <= crash_threshold and last_close < ma20:
@@ -209,6 +351,7 @@ def _analyze_frame(ticker: str, name: str, df: pd.DataFrame, is_etf: bool) -> di
         "entry_low": entry_low,
         "entry_high": entry_high,
         "stop_loss": stop_loss,
+        "target_1": target_1,
         "trail_stop": trail_stop,
         "hard_breach_line": hard_breach_line,
         "days_below_ma60": days_below_ma60,
@@ -224,29 +367,46 @@ def run_swing_scan(force_refresh: bool = False) -> dict[str, Any]:
         if found:
             return cached
 
-    all_tickers = list(dict.fromkeys(list(TW_STOCK_NAMES.keys()) + list(TW_ETF_NAMES.keys())))
-    batch = _download_universe(all_tickers)
-    if batch is None or batch.empty:
+    frames = load_universe_frames(force_refresh=force_refresh)
+    if not frames:
         raise RuntimeError("無法取得台股波段掃描行情資料（Yahoo Finance 暫時無回應），請稍後再試。")
 
-    stock_items, etf_items = [], []
+    analyzed_stocks, analyzed_etfs = [], []
     all_analyzed: dict[str, dict[str, Any]] = {}
 
     for ticker, name in TW_STOCK_NAMES.items():
-        item = _analyze_frame(ticker, name, _extract_ticker_frame(batch, ticker), is_etf=False)
+        item = _analyze_frame(ticker, name, frames.get(ticker), is_etf=False)
         if item:
-            stock_items.append(item)
+            analyzed_stocks.append(item)
             all_analyzed[ticker] = item
 
     for ticker, name in TW_ETF_NAMES.items():
-        item = _analyze_frame(ticker, name, _extract_ticker_frame(batch, ticker), is_etf=True)
+        item = _analyze_frame(ticker, name, frames.get(ticker), is_etf=True)
         if item:
-            etf_items.append(item)
+            analyzed_etfs.append(item)
             all_analyzed[ticker] = item
 
     bench = all_analyzed.get(_BENCHMARK_SYMBOL)
     if not bench:
         raise RuntimeError("無法取得 0050 基準資料，暫停產出波段選股報告。")
+
+    # Use the most common latest date as the report date; anything older is stale data
+    # (e.g. Yahoo missing an ETF bar that TWSE could not repair) and must not drive
+    # rankings, breakdown warnings or emergency alerts.
+    latest_dates = [item["as_of"] for item in all_analyzed.values()]
+    newest = max(latest_dates)
+    if latest_dates.count(newest) * 2 >= len(latest_dates):
+        as_of = newest
+    else:  # a few tickers ran ahead (unusual) – trust the majority date
+        as_of = max(set(latest_dates), key=lambda d: (latest_dates.count(d), d))
+    stale_codes = []
+    for item in all_analyzed.values():
+        item["stale"] = item["as_of"] < as_of
+        if item["stale"]:
+            stale_codes.append(item["code"])
+
+    stock_items = [item for item in analyzed_stocks if not item["stale"]]
+    etf_items = [item for item in analyzed_etfs if not item["stale"]]
 
     market_bull = bool(bench["close"] > bench["ma60"])
     top_stocks = sorted(
@@ -266,10 +426,11 @@ def run_swing_scan(force_refresh: bool = False) -> dict[str, Any]:
     )[:5]
 
     result = {
-        "as_of": bench["as_of"],
+        "as_of": as_of,
         "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M"),
-        "loaded_stocks": len(stock_items),
-        "loaded_etfs": len(etf_items),
+        "loaded_stocks": len(analyzed_stocks),
+        "loaded_etfs": len(analyzed_etfs),
+        "stale_codes": stale_codes,
         "market_bull": market_bull,
         "benchmark": bench,
         "top_stocks": top_stocks,
@@ -320,18 +481,13 @@ def _mini_col(label: str, value: str, value_color: str = "#1F618D") -> dict:
 def _candidate_card(idx: int, item: dict[str, Any], is_etf: bool) -> dict:
     ret_color = "#C0392B" if item["ret60_pct"] >= 0 else "#1E8449"
     entry_str = f"{item['entry_low']:,.1f}~{item['entry_high']:,.1f}"
-    if is_etf:
-        cols = [
-            _mini_col("進場區間", entry_str, "#1F618D"),
-            _mini_col("移動防守", f"{item['trail_stop']:,.2f}", "#C0392B"),
-            _mini_col("季線 MA60", f"{item['ma60']:,.2f}", "#374151"),
-        ]
-    else:
-        cols = [
-            _mini_col("進場區間", entry_str, "#1F618D"),
-            _mini_col("收盤止損", f"{item['stop_loss']:,.2f}", "#C0392B"),
-            _mini_col("移動停利", f"{item['trail_stop']:,.2f}", "#1E8449"),
-        ]
+    stop_pct = (item["stop_loss"] / item["close"] - 1.0) * 100.0
+    target_pct = (item["target_1"] / item["close"] - 1.0) * 100.0
+    cols = [
+        _mini_col("進場區間", entry_str, "#1F618D"),
+        _mini_col(f"停損價 {stop_pct:.0f}%", f"{item['stop_loss']:,.2f}", "#1E8449"),
+        _mini_col(f"目標價 +{target_pct:.0f}%", f"{item['target_1']:,.2f}", "#C0392B"),
+    ]
     return {
         "type": "box",
         "layout": "vertical",
@@ -375,6 +531,8 @@ def format_swing_report(scan: dict[str, Any]) -> dict[str, Any]:
         if market_bull else
         f"🔴 大盤修正觀望｜0050 收 {bench['close']:.2f}（低於季線 {bench['ma60']:.2f} 第 {bench['days_below_ma60']} 日）"
     )
+    if bench.get("stale"):
+        regime_badge += f"（0050 資料僅至 {bench['as_of']}）"
     regime_advice = (
         "站穩季線：可依各股進場區間分批操作，以收盤防守價控管風險。"
         if market_bull else
@@ -394,7 +552,7 @@ def format_swing_report(scan: dict[str, Any]) -> dict[str, Any]:
                 _text(regime_advice, "xs", "#4B5563", "regular", "xs"),
             ],
         },
-        _text("🔥 強勢個股 Top-5（攻擊型｜右欄為60日漲跌）", "sm", "#1F2937", "bold", "lg"),
+        _text("🔥 強勢個股 Top-5（攻擊型｜右欄為近60日漲跌）", "sm", "#1F2937", "bold", "lg"),
     ]
     plain = [
         f"📈 川投顧｜台股波段選股週報（{scan['as_of']}）",
@@ -409,7 +567,7 @@ def format_swing_report(scan: dict[str, Any]) -> dict[str, Any]:
             body.append(_candidate_card(idx, item, is_etf=False))
             plain.append(
                 f"{idx}. {item['code']} {item['name']}｜收 {item['close']:,.2f}（60日 {item['ret60_pct']:+.1f}%）\n"
-                f"　進場 {item['entry_low']:,.2f}~{item['entry_high']:,.2f}｜止損 {item['stop_loss']:,.2f}｜移停 {item['trail_stop']:,.2f}"
+                f"　進場 {item['entry_low']:,.2f}~{item['entry_high']:,.2f}｜停損 {item['stop_loss']:,.2f}｜目標 {item['target_1']:,.2f}"
             )
     else:
         body.append(_text("目前沒有符合「站上季線且動能為正」的個股。", "xs", "#6B7280", "regular", "sm"))
@@ -423,7 +581,7 @@ def format_swing_report(scan: dict[str, Any]) -> dict[str, Any]:
             body.append(_candidate_card(idx, item, is_etf=True))
             plain.append(
                 f"{idx}. {item['code']} {item['name']}｜收 {item['close']:,.2f}（60日 {item['ret60_pct']:+.1f}%）\n"
-                f"　進場 {item['entry_low']:,.2f}~{item['entry_high']:,.2f}｜防守 {item['trail_stop']:,.2f}｜季線 {item['ma60']:,.2f}"
+                f"　進場 {item['entry_low']:,.2f}~{item['entry_high']:,.2f}｜停損 {item['stop_loss']:,.2f}｜目標 {item['target_1']:,.2f}"
             )
     else:
         body.append(_text("目前沒有符合條件的強勢 ETF。", "xs", "#6B7280", "regular", "sm"))
@@ -438,12 +596,18 @@ def format_swing_report(scan: dict[str, Any]) -> dict[str, Any]:
             reason = "、".join(item["weak_reasons"])
             weak_rows.append({
                 "type": "box",
-                "layout": "horizontal",
-                "spacing": "sm",
+                "layout": "vertical",
+                "spacing": "none",
                 "contents": [
-                    _text(f"{item['code']} {item['name']}", "xs", "#7B241C", "bold", "none", "start", flex=4),
-                    _text(f"{item['close']:,.2f}", "xs", "#374151", "bold", "none", "end", flex=2),
-                    _text(reason, "xxs", "#922B21", "regular", "none", "end", flex=5),
+                    {
+                        "type": "box",
+                        "layout": "horizontal",
+                        "contents": [
+                            _text(f"{item['code']} {item['name']}", "xs", "#7B241C", "bold", "none", "start", flex=7),
+                            _text(f"收 {item['close']:,.2f}", "xs", "#374151", "bold", "none", "end", flex=4),
+                        ],
+                    },
+                    _text(f"└ {reason}", "xxs", "#922B21", "regular", "xs"),
                 ],
             })
             plain.append(f"・{item['code']} {item['name']}（收 {item['close']:,.2f}）：{reason}")
@@ -461,9 +625,16 @@ def format_swing_report(scan: dict[str, Any]) -> dict[str, Any]:
         body.append(_text("本週掃描標的未出現新增破線警示。", "xs", "#6B7280", "regular", "xs"))
         plain.append("本週掃描標的未出現新增破線警示。")
 
+    stale_codes = scan.get("stale_codes") or []
+    stale_note = (
+        f"⏳ 資料延遲暫不評估：{'、'.join(stale_codes[:6])}{'…' if len(stale_codes) > 6 else ''}\n"
+        if stale_codes else ""
+    )
     footer_note = (
         f"掃描 {scan['loaded_stocks']} 檔台股＋{scan['loaded_etfs']} 檔 ETF｜更新 {scan['generated_at']}\n"
-        "※ 管理員測試版；以收盤價確認停損，非投資建議。"
+        f"{stale_note}"
+        "※ 停損以收盤價確認；漲到目標價後不急著全賣，改用「買進後最高收盤 −3.2×ATR」移動停利保護獲利。"
+        "管理員測試版，非投資建議。"
     )
     body.append({"type": "separator", "margin": "lg", "color": "#E5E7EB"})
     body.append(_text(footer_note, "xxs", "#888888", "regular", "sm", "center"))

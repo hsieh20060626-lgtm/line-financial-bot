@@ -1842,6 +1842,7 @@ def handle_command(text, user_id=None):
             "🔐 川投顧管理員選單\n請選擇要執行的管理功能：",
             build_quick([
                 ("波段選股", "波段選股"),
+                ("選股績效", "選股績效"),
                 ("緊急檢查", "緊急檢查"),
                 ("客戶管理", "客戶管理"),
                 ("停用名單", "停用名單"),
@@ -1855,16 +1856,40 @@ def handle_command(text, user_id=None):
         if not ADMIN_USER_ID or not user_id or not hmac.compare_digest(user_id, ADMIN_USER_ID):
             return "此功能目前為管理員測試中，尚未對外開放。", default_quick
         try:
-            from swing_scanner import run_swing_scan, format_swing_report
+            from swing_scanner import run_swing_scan, format_swing_report, load_universe_frames
+            import swing_tracker
 
             scan = run_swing_scan()
+            try:
+                swing_tracker.sync(scan, load_universe_frames())
+            except Exception:
+                logger.warning("波段選股自動紀錄績效失敗（不影響選股回傳）", exc_info=True)
             return format_swing_report(scan), build_quick([
+                ("選股績效", "選股績效"),
                 ("緊急檢查", "緊急檢查"),
                 ("返回管理員選單", "管理員"),
             ])
         except Exception as exc:
             logger.exception("管理員波段選股掃描失敗")
             return f"波段選股掃描暫時失敗：{type(exc).__name__}，請稍後再試。", default_quick
+
+    # 管理員專屬測試功能：查看波段選股前瞻實戰勝率、淨報酬與同期 0050 比較。
+    if command in ("選股績效", "績效", "選股成績"):
+        if not ADMIN_USER_ID or not user_id or not hmac.compare_digest(user_id, ADMIN_USER_ID):
+            return "此功能目前為管理員測試中，尚未對外開放。", default_quick
+        try:
+            from swing_scanner import load_universe_frames
+            import swing_tracker
+
+            synced = swing_tracker.sync(None, load_universe_frames())
+            return swing_tracker.format_scorecard(synced["records"], sheet_ok=synced["sheet_ok"]), build_quick([
+                ("波段選股", "波段選股"),
+                ("緊急檢查", "緊急檢查"),
+                ("返回管理員選單", "管理員"),
+            ])
+        except Exception as exc:
+            logger.exception("管理員選股績效查詢失敗")
+            return f"選股績效讀取暫時失敗：{type(exc).__name__}，請稍後再試。", default_quick
 
     # 管理員專屬測試功能：盤前突發事件（黃燈）＋台股重點標的硬停損（紅燈）手動巡檢。
     if command in ("緊急檢查", "緊急預警"):
@@ -1876,6 +1901,7 @@ def handle_command(text, user_id=None):
             result = check_emergency(mode="all", force_report=True, respect_cooldown=False)
             return result["card"], build_quick([
                 ("波段選股", "波段選股"),
+                ("選股績效", "選股績效"),
                 ("返回管理員選單", "管理員"),
             ])
         except Exception as exc:
@@ -2434,9 +2460,15 @@ def push_swing_route():
     if not ADMIN_USER_ID:
         return {"status": "error", "message": "ADMIN_USER_ID 未設定，未推播。"}, 400
     try:
-        from swing_scanner import run_swing_scan, format_swing_report
+        from swing_scanner import run_swing_scan, format_swing_report, load_universe_frames
+        import swing_tracker
 
         scan = run_swing_scan(force_refresh=True)
+        tracked = {"new_count": 0, "changed_count": 0, "sheet_ok": False}
+        try:
+            tracked = swing_tracker.sync(scan, load_universe_frames())
+        except Exception:
+            logger.warning("排程波段週報自動紀錄績效失敗", exc_info=True)
         _push_to_admin(format_swing_report(scan))
         return {
             "status": "success",
@@ -2444,12 +2476,102 @@ def push_swing_route():
             "market_bull": scan["market_bull"],
             "top_stocks": [item["code"] for item in scan["top_stocks"]],
             "top_etfs": [item["code"] for item in scan["top_etfs"]],
+            "tracked_new": tracked.get("new_count", 0),
+            "tracked_sheet_ok": tracked.get("sheet_ok", False),
             "sent_to": "admin_only",
         }
     except LineQuotaExceededError as exc:
         return {"status": "quota_exceeded", "message": str(exc)}, 429
     except Exception as exc:
         logger.exception("管理員波段週報推播失敗")
+        return {"status": "error", "error": type(exc).__name__}, 500
+
+
+@app.route("/sync_swing", methods=["GET", "POST"])
+def sync_swing_route():
+    """靜音排程端點：台股開盤自動分析記帳（mode=open）或收盤結算（mode=settle），不推播 LINE。"""
+    if not _is_valid_cron_request():
+        abort(403)
+
+    mode = (request.args.get("mode", "open") or "open").strip().lower()
+    if mode not in ("open", "settle"):
+        mode = "open"
+    force = request.args.get("force", "").lower() in ("1", "true", "yes")
+
+    try:
+        if not force:
+            from twse_calendar import check_twse_trading_day
+
+            day_check = check_twse_trading_day()
+            if not day_check["is_trading_day"]:
+                return {
+                    "status": "skipped",
+                    "skipped": True,
+                    "reason": day_check["reason"],
+                    "date": day_check["date"],
+                    "calendar_source": day_check["source"],
+                    "mode": mode,
+                    "sent": False,
+                }
+
+        from swing_scanner import run_swing_scan, format_swing_report, load_universe_frames
+        import swing_tracker
+
+        scan = run_swing_scan(force_refresh=True)
+        frames = load_universe_frames()
+        tracked = {"records": [], "new_count": 0, "changed_count": 0, "sheet_ok": False}
+        try:
+            tracked = swing_tracker.sync(scan if mode == "open" else None, frames)
+        except Exception:
+            logger.warning("靜音排程自動紀錄績效失敗", exc_info=True)
+
+        def _pick_summary(item):
+            return {
+                "code": item["code"],
+                "name": item["name"],
+                "is_etf": item["is_etf"],
+                "as_of": item["as_of"],
+                "close": item["close"],
+                "entry_low": item["entry_low"],
+                "entry_high": item["entry_high"],
+                "stop_loss": item["stop_loss"],
+                "target_1": item["target_1"],
+                "atr14": item["atr14"],
+                "ma60": item["ma60"],
+                "ret60_pct": item["ret60_pct"],
+                "rs_score": item["rs_score"],
+            }
+
+        report = format_swing_report(scan)
+        return {
+            "status": "success",
+            "mode": mode,
+            "as_of": scan["as_of"],
+            "market_bull": scan["market_bull"],
+            "benchmark": {
+                "code": "0050",
+                "as_of": scan["benchmark"]["as_of"],
+                "close": scan["benchmark"]["close"],
+                "ma60": scan["benchmark"]["ma60"],
+                "day_ret_pct": scan["benchmark"]["day_ret_pct"],
+                "days_below_ma60": scan["benchmark"]["days_below_ma60"],
+            },
+            "top_stocks": [_pick_summary(item) for item in scan["top_stocks"]],
+            "top_etfs": [_pick_summary(item) for item in scan["top_etfs"]],
+            "weak_alerts": [
+                {"code": i["code"], "name": i["name"], "close": i["close"], "reasons": i["weak_reasons"]}
+                for i in scan["weak_alerts"]
+            ],
+            "stale_codes": scan.get("stale_codes") or [],
+            "tracked_new": tracked.get("new_count", 0),
+            "tracked_changed": tracked.get("changed_count", 0),
+            "tracked_sheet_ok": tracked.get("sheet_ok", False),
+            "stats": swing_tracker.compute_stats(tracked.get("records") or []),
+            "report_text": report["text"],
+            "sent": False,
+        }
+    except Exception as exc:
+        logger.exception("靜音波段同步端點執行失敗")
         return {"status": "error", "error": type(exc).__name__}, 500
 
 
@@ -2484,6 +2606,14 @@ def check_emergency_route():
         from emergency_alert import check_emergency
 
         result = check_emergency(mode=mode, force_report=force, respect_cooldown=not force)
+        if result["mode"] in ("close_stop", "all"):
+            try:
+                from swing_scanner import load_universe_frames
+                import swing_tracker
+
+                swing_tracker.sync(None, load_universe_frames())
+            except Exception:
+                logger.warning("尾盤排程自動更新選股績效失敗", exc_info=True)
         sent = False
         if result["should_send"]:
             _push_to_admin(result["card"])
@@ -2665,7 +2795,7 @@ def _is_admin_management_command(text):
     """Return True only for commands that a blocked administrator may still use."""
     value = str(text or "").strip()
     return bool(
-        value in {"管理員", "公告", "波段選股", "選股", "週報", "緊急檢查", "緊急預警"}
+        value in {"管理員", "公告", "波段選股", "選股", "週報", "選股績效", "績效", "選股成績", "緊急檢查", "緊急預警"}
         or re.fullmatch(r"客戶管理(?:\s+\d+)?", value)
         or re.fullmatch(r"停用名單(?:\s+\d+)?", value)
         or re.fullmatch(r"(?:客戶停用確認|客戶恢復確認|確認停用客戶|確認恢復客戶)\s+U[A-Za-z0-9]{9,}", value)
