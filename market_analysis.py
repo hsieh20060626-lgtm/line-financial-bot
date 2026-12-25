@@ -315,8 +315,8 @@ def format_market_analysis(
                 "margin": "sm",
                 "contents": [
                     _metric_box("建議進場區間", entry_range, "#1F618D", "MA5~MA10"),
-                    _metric_box("收盤初始止損", f"{swing_plan['stop_loss']:,.2f}", "#C0392B", "-2.8×ATR"),
-                    _metric_box("第一目標參考", f"{swing_plan['target_1']:,.2f}", "#1E8449", "+3.5×ATR"),
+                    _metric_box("收盤初始止損", f"{swing_plan['stop_loss']:,.2f}", "#1E8449", "-2.8×ATR"),
+                    _metric_box("第一目標參考", f"{swing_plan['target_1']:,.2f}", "#C0392B", "+3.5×ATR"),
                 ],
             })
             if swing_plan["below_ma60"]:
@@ -324,7 +324,7 @@ def format_market_analysis(
                 note_bg, note_color = "#FDEDEC", "#B03A2E"
             else:
                 ma60_str = f"｜季線 {swing_plan['ma60']:,.2f}" if swing_plan["ma60"] is not None else ""
-                note = f"📌 移動停利紀律：不設獲利上限，以波段高點 -3.2×ATR 控管（ATR14={swing_plan['atr14']:.2f}{ma60_str}）"
+                note = f"📌 達目標價後不急著全賣，改用「買進後最高收盤 −3.2×ATR」移動停利保護獲利（ATR14={swing_plan['atr14']:.2f}{ma60_str}）"
                 note_bg, note_color = "#EBF5FB", "#2C3E50"
             trade_plan_components.append({
                 "type": "box",
@@ -361,14 +361,14 @@ def format_market_analysis(
                 "spacing": "sm",
                 "margin": "sm",
                 "contents": [
-                    _metric_box("移動停利防守", f"{swing_plan['trailing_stop']:,.2f}", "#C0392B", "-3.2×ATR"),
+                    _metric_box("移動防守線", f"{swing_plan['trailing_stop']:,.2f}", "#1E8449", "跌破就出場"),
                     _metric_box("季線 MA60", ma60_text, "#1F618D", "趨勢生命線"),
                     _metric_box("日波動 ATR14", f"{swing_plan['atr14']:.2f}", "#566573", f"20日高 {swing_plan['anchor_high']:,.1f}"),
                 ],
             })
             trade_plan_plain += [
                 swing_plan["defense_status"],
-                f"移動停利防守：{swing_plan['trailing_stop']:,.2f}（近20日高 {swing_plan['anchor_high']:,.2f} - 3.2×ATR）",
+                f"移動防守線（跌破就出場）：{swing_plan['trailing_stop']:,.2f}（近20日高 {swing_plan['anchor_high']:,.2f} − 3.2×ATR）",
                 f"季線生命線 MA60：{ma60_text}｜ATR14：{swing_plan['atr14']:.2f}",
             ]
 

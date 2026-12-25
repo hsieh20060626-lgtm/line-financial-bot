@@ -111,7 +111,7 @@ class SwingAndEmergencyTests(unittest.TestCase):
         self.assertNotIn("波段價位與風控參考", regular_out["text"])
         self.assertIn("波段價位與風控參考", admin_unheld["text"])
         self.assertIn("收盤初始止損", admin_unheld["text"])
-        self.assertIn("移動停利防守", admin_held["text"])
+        self.assertIn("移動防守線", admin_held["text"])
 
         _assert_valid_flex_bubble(self, regular_out["bubble"])
         _assert_valid_flex_bubble(self, admin_unheld["bubble"])
@@ -126,7 +126,10 @@ class SwingAndEmergencyTests(unittest.TestCase):
             "1301.TW": _make_ohlcv(100, 60, 150),  # Downtrend laggard must not be eligible
         }
         batch = pd.concat(frames, axis=1)
-        with patch("swing_scanner._download_universe", return_value=batch):
+        with (
+            patch("swing_scanner._download_universe", return_value=batch),
+            patch("swing_scanner._fetch_twse_daily_quotes", return_value={}),
+        ):
             scan = swing_scanner.run_swing_scan(force_refresh=True)
 
         self.assertTrue(scan["market_bull"])
@@ -138,10 +141,37 @@ class SwingAndEmergencyTests(unittest.TestCase):
         self.assertIn("0052", etf_codes)
         self.assertNotIn("0052", stock_codes)
 
+        # Target must be above entry_high and stop_loss below entry_low for every candidate
+        for item in scan["top_stocks"] + scan["top_etfs"]:
+            self.assertGreater(item["target_1"], item["entry_high"])
+            self.assertLess(item["stop_loss"], item["entry_low"])
+
         card = swing_scanner.format_swing_report(scan)
         _assert_valid_flex_bubble(self, card["bubble"])
         self.assertIn("強勢個股 Top-5", card["text"])
         self.assertIn("強勢 ETF Top-3", card["text"])
+        self.assertIn("目標", card["text"])
+        self.assertNotIn("移停", card["text"])
+
+    def test_twse_repair_fills_missing_etf_bar_and_stale_guard_filters_unrepaired(self):
+        full_stock = _make_ohlcv(100, 140, 150)
+        # Drop the last trading bar on 0050.TW (simulating Yahoo missing ETF latest day)
+        missing_day = full_stock.index[-1]
+        lagging_etf = _make_ohlcv(80, 100, 150).iloc[:-1]
+        lagging_other = _make_ohlcv(90, 120, 150).iloc[:-1]
+
+        twse_day = {
+            "0050": {"Open": 100.5, "High": 102.0, "Low": 99.5, "Close": 101.5, "Volume": 1_000_000.0},
+        }
+        with patch("swing_scanner._fetch_twse_daily_quotes", return_value=twse_day):
+            repaired = swing_scanner._repair_with_twse(
+                {"2330.TW": full_stock, "0050.TW": lagging_etf, "0052.TW": lagging_other},
+                now=missing_day.to_pydatetime().replace(hour=12, tzinfo=swing_scanner.TW_TZ),
+            )
+        # 0050 was repaired with TWSE's bar; 0052 remained one day behind
+        self.assertEqual(repaired["0050.TW"].index[-1].date(), missing_day.date())
+        self.assertAlmostEqual(float(repaired["0050.TW"]["Close"].iloc[-1]), 101.5)
+        self.assertLess(repaired["0052.TW"].index[-1].date(), missing_day.date())
 
     def test_emergency_alert_triggers_on_sox_or_nvda_crash_and_dedupes_same_day(self):
         fake_quotes = {
@@ -166,15 +196,17 @@ class SwingAndEmergencyTests(unittest.TestCase):
         self.assertTrue(second["triggered"])
         self.assertFalse(second["should_send"])
 
-    def test_emergency_alert_close_stop_triggers_red_on_systemic_or_leader_crash(self):
+    def test_emergency_alert_close_stop_triggers_red_and_skips_stale_bars(self):
+        today = emergency_alert._today_tw()
         fake_scan = {
-            "as_of": "2026-12-24",
+            "as_of": today,
             "market_bull": False,
             "benchmark": {
                 "close": 180.0,
                 "ma60": 190.0,
                 "day_ret_pct": -3.6,
                 "days_below_ma60": 2,
+                "stale": False,
             },
             "top_stocks": [
                 {
@@ -186,6 +218,7 @@ class SwingAndEmergencyTests(unittest.TestCase):
                     "ma20": 1020.0,
                     "day_ret_pct": -6.8,
                     "hard_breach_line": 980.0,
+                    "stale": False,
                 }
             ],
             "top_etfs": [],
@@ -200,6 +233,13 @@ class SwingAndEmergencyTests(unittest.TestCase):
         self.assertIn("0050", res["card"]["text"])
         self.assertIn("2330", res["card"]["text"])
         _assert_valid_flex_bubble(self, res["card"]["bubble"])
+
+        # Stale benchmark date must not re-fire scheduled close_stop alerts
+        stale_scan = dict(fake_scan, as_of="2020-01-02")
+        with patch("emergency_alert.run_swing_scan", return_value=stale_scan):
+            stale_res = emergency_alert.check_emergency(mode="close_stop", force_report=False, respect_cooldown=False)
+        self.assertFalse(stale_res["triggered"])
+        self.assertFalse(stale_res["should_send"])
 
     def test_emergency_alert_stays_silent_when_all_clear_and_valid_flex(self):
         calm_quotes = {
@@ -217,17 +257,82 @@ class SwingAndEmergencyTests(unittest.TestCase):
         self.assertFalse(res["should_send"])
         _assert_valid_flex_bubble(self, res["card"]["bubble"])
 
+    def test_swing_tracker_records_evaluates_and_formats_valid_scorecard(self):
+        import swing_tracker
+
+        with swing_tracker._MEMORY_LOCK:
+            swing_tracker._MEMORY_RECORDS.clear()
+
+        # Build 90 business days: flat 100 for 65 days, signal on day 64, then rallies +25% and drops to trigger trail
+        dates = pd.bdate_range("2026-06-01", periods=90)
+        closes = [100.0] * 65 + [102.0, 108.0, 115.0, 122.0, 125.0, 114.0] + [112.0] * 19
+        df_win = pd.DataFrame(
+            {
+                "Open": closes,
+                "High": [c + 1.0 for c in closes],
+                "Low": [c - 1.0 for c in closes],
+                "Close": closes,
+                "Volume": [500_000.0] * len(dates),
+            },
+            index=dates,
+        )
+        df_bench = pd.DataFrame(
+            {
+                "Open": [100.0] * len(dates),
+                "High": [101.0] * len(dates),
+                "Low": [99.0] * len(dates),
+                "Close": [100.0] * len(dates),
+                "Volume": [1_000_000.0] * len(dates),
+            },
+            index=dates,
+        )
+        pick_date = dates[64].strftime("%Y-%m-%d")
+        rec = swing_tracker.normalize_record({
+            "pick_id": f"{swing_tracker.iso_week(pick_date)}|2330",
+            "week": swing_tracker.iso_week(pick_date),
+            "pick_date": pick_date,
+            "code": "2330",
+            "name": "台積電",
+            "kind": "個股",
+            "regime": "實戰",
+            "rank": 1,
+            "signal_close": 100.0,
+            "stop": 92.0,
+            "target": 112.0,
+            "atr": 3.0,
+            "status": "待進場",
+        })
+        settled = swing_tracker.evaluate_record(rec, {"2330.TW": df_win, "0050.TW": df_bench})
+        # High close 125 -> trail = 125 - 3.2*3 = 115.4 -> next close 114 triggers 移動停利出場
+        self.assertEqual(settled["status"], "移動停利出場")
+        self.assertTrue(settled["hit_target"])
+        self.assertAlmostEqual(settled["entry_price"], 102.0)
+        self.assertAlmostEqual(settled["exit_price"], 114.0)
+        self.assertGreater(settled["net_ret_pct"], 10.0)
+        self.assertGreater(settled["excess_pct"], 10.0)
+
+        # Scorecard Flex validity for both empty and populated states
+        empty_card = swing_tracker.format_scorecard([], sheet_ok=True)
+        _assert_valid_flex_bubble(self, empty_card["bubble"])
+        pop_card = swing_tracker.format_scorecard([settled], sheet_ok=False)
+        _assert_valid_flex_bubble(self, pop_card["bubble"])
+        self.assertIn("勝率", pop_card["text"])
+        self.assertIn("Apps Script", pop_card["text"])
+
     def test_admin_commands_and_routes_enforce_strict_admin_access(self):
-        # Non-admin blocked from 波段選股 and 緊急檢查
+        # Non-admin blocked from 波段選股, 選股績效, and 緊急檢查
         text_swing, _ = bot.handle_command("波段選股", user_id="U99999999999999999999999")
+        text_perf, _ = bot.handle_command("選股績效", user_id="U99999999999999999999999")
         text_emerg, _ = bot.handle_command("緊急檢查", user_id="U99999999999999999999999")
         self.assertIn("管理員測試中", text_swing)
+        self.assertIn("管理員測試中", text_perf)
         self.assertIn("管理員測試中", text_emerg)
 
-        # Admin menu exposes both buttons
+        # Admin menu exposes all three buttons
         _, admin_quick = bot.handle_command("管理員", user_id=bot.ADMIN_USER_ID)
         labels = [item.action.label for item in admin_quick]
         self.assertIn("波段選股", labels)
+        self.assertIn("選股績效", labels)
         self.assertIn("緊急檢查", labels)
 
         # HTTP cron routes reject unauthorized callers and stay silent on all-clear

@@ -282,6 +282,92 @@ function doPost(e) {
       }
     }
 
+    const SWING_SHEET_NAME = "波段選股績效";
+    const SWING_FIELDS = [
+      "pick_id", "week", "pick_date", "code", "name", "kind", "regime", "rank",
+      "signal_close", "stop", "target", "atr",
+      "entry_date", "entry_price", "bench_entry",
+      "status", "exit_date", "exit_price", "hit_target",
+      "max_gain_pct", "max_dd_pct", "net_ret_pct", "bench_ret_pct", "excess_pct",
+      "days_held", "updated_at"
+    ];
+
+    if (action === "list_swing_picks") {
+      const sheet = ss.getSheetByName(SWING_SHEET_NAME);
+      if (!sheet || sheet.getLastRow() < 2) {
+        return jsonResponse({status: "success", records: []});
+      }
+      const limit = Math.max(1, Math.min(Number(body.limit) || 300, 1000));
+      const lastRow = sheet.getLastRow();
+      const startRow = Math.max(2, lastRow - limit + 1);
+      const rows = sheet.getRange(startRow, 1, lastRow - startRow + 1, SWING_FIELDS.length).getDisplayValues();
+      const records = rows
+        .filter(row => String(row[0] || "").trim() !== "")
+        .map(row => {
+          const obj = {};
+          for (let i = 0; i < SWING_FIELDS.length; i++) {
+            obj[SWING_FIELDS[i]] = row[i];
+          }
+          return obj;
+        });
+      return jsonResponse({status: "success", records: records});
+    }
+
+    if (action === "upsert_swing_picks") {
+      const incoming = Array.isArray(body.records) ? body.records : [];
+      if (incoming.length === 0 || incoming.length > 100) {
+        throw new Error("選股績效寫入筆數需介於 1 至 100");
+      }
+      const lock = LockService.getScriptLock();
+      lock.waitLock(10000);
+      try {
+        let sheet = ss.getSheetByName(SWING_SHEET_NAME);
+        if (!sheet) {
+          sheet = ss.insertSheet(SWING_SHEET_NAME);
+          sheet.appendRow(SWING_FIELDS);
+        }
+        if (sheet.getLastRow() === 0) {
+          sheet.appendRow(SWING_FIELDS);
+        }
+        const lastRow = sheet.getLastRow();
+        const existingIndex = {};
+        if (lastRow > 1) {
+          const ids = sheet.getRange(2, 1, lastRow - 1, 1).getDisplayValues().flat();
+          for (let i = 0; i < ids.length; i++) {
+            const id = String(ids[i] || "").trim();
+            if (id) existingIndex[id] = i + 2;
+          }
+        }
+        let inserted = 0;
+        let updated = 0;
+        const toAppend = [];
+        for (let r = 0; r < incoming.length; r++) {
+          const rec = incoming[r] || {};
+          const pickId = String(rec.pick_id || "").trim();
+          if (!pickId || pickId.length > 60) continue;
+          const rowValues = SWING_FIELDS.map(f => {
+            const v = rec[f];
+            return (v === undefined || v === null) ? "" : v;
+          });
+          if (existingIndex[pickId]) {
+            sheet.getRange(existingIndex[pickId], 1, 1, SWING_FIELDS.length).setValues([rowValues]);
+            updated++;
+          } else {
+            toAppend.push(rowValues);
+            existingIndex[pickId] = lastRow + toAppend.length;
+            inserted++;
+          }
+        }
+        if (toAppend.length > 0) {
+          sheet.getRange(lastRow + 1, 1, toAppend.length, SWING_FIELDS.length).setValues(toAppend);
+        }
+        SpreadsheetApp.flush();
+        return jsonResponse({status: "success", inserted: inserted, updated: updated});
+      } finally {
+        lock.releaseLock();
+      }
+    }
+
     throw new Error("不支援的 action");
   } catch (error) {
     return jsonResponse({status: "error", message: String(error && error.message || error)});
