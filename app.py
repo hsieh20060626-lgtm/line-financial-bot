@@ -2455,7 +2455,7 @@ def push_swing_route():
 
 @app.route("/check_emergency", methods=["GET", "POST"])
 def check_emergency_route():
-    """管理員專用緊急預警排程（mode=premarket|close_stop|all）；沒出大事時靜音不發 LINE。"""
+    """管理員專用緊急預警排程（mode=premarket|close_stop|all）；非台股開盤日自動略過，沒出大事時靜音不發 LINE。"""
     if not _is_valid_cron_request():
         abort(403)
     if not ADMIN_USER_ID:
@@ -2464,6 +2464,23 @@ def check_emergency_route():
     mode = request.args.get("mode", "all")
     force = request.args.get("force", "").lower() in ("1", "true", "yes")
     try:
+        if not force:
+            from twse_calendar import check_twse_trading_day
+
+            day_check = check_twse_trading_day()
+            if not day_check["is_trading_day"]:
+                return {
+                    "status": "skipped",
+                    "skipped": True,
+                    "reason": day_check["reason"],
+                    "date": day_check["date"],
+                    "calendar_source": day_check["source"],
+                    "mode": mode,
+                    "triggered": False,
+                    "sent": False,
+                    "sent_to": "none",
+                }
+
         from emergency_alert import check_emergency
 
         result = check_emergency(mode=mode, force_report=force, respect_cooldown=not force)
