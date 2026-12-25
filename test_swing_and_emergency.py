@@ -1,0 +1,261 @@
+"""Unit tests for admin-only ATR trade plan, TW Stock+ETF swing scanner, and 2-tier emergency alerts."""
+import os
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+
+os.environ.setdefault("LINE_CHANNEL_ACCESS_TOKEN", "test-access-token")
+os.environ.setdefault("LINE_CHANNEL_SECRET", "test-channel-secret")
+os.environ.setdefault("ADMIN_USER_ID", "U123456789012345678901234")
+os.environ.setdefault("CRON_SECRET", "test-cron-secret")
+
+from linebot.v3.messaging import FlexContainer  # noqa: E402
+
+import app as bot  # noqa: E402
+import emergency_alert  # noqa: E402
+import indicators  # noqa: E402
+import shared_cache  # noqa: E402
+import swing_scanner  # noqa: E402
+from market_analysis import format_market_analysis  # noqa: E402
+
+
+def _make_ohlcv(start_price=100.0, end_price=140.0, periods=150):
+    dates = pd.bdate_range("2026-01-01", periods=periods)
+    close = pd.Series(np.linspace(start_price, end_price, periods), index=dates)
+    return pd.DataFrame(
+        {
+            "Open": close - 0.5,
+            "High": close + 1.5,
+            "Low": close - 1.5,
+            "Close": close,
+            "Volume": np.full(periods, 500_000.0),
+        },
+        index=dates,
+    )
+
+
+def _assert_valid_flex_bubble(testcase, bubble):
+    testcase.assertIsInstance(bubble, dict)
+    testcase.assertEqual(bubble.get("type"), "bubble")
+    parsed = FlexContainer.from_dict(bubble)
+    testcase.assertIsNotNone(parsed)
+
+
+class SwingAndEmergencyTests(unittest.TestCase):
+    def setUp(self):
+        with shared_cache._LOCK:
+            shared_cache._CACHE.clear()
+        with emergency_alert._ALERT_LOCK:
+            emergency_alert._SENT_ALERTS.clear()
+
+    def test_indicators_include_atr_bollinger_kd_and_swing_plan(self):
+        daily = indicators.calculate_daily_indicators(_make_ohlcv(100, 140, 150))
+        self.assertIsNotNone(daily["atr14"])
+        self.assertGreater(daily["atr14"], 0)
+        self.assertIsNotNone(daily["bollinger"]["mid"])
+        self.assertIsNotNone(daily["kd"]["k"])
+
+        plan_unheld = indicators.compute_swing_plan(daily, "unheld")
+        self.assertIsNotNone(plan_unheld)
+        self.assertLess(plan_unheld["stop_loss"], plan_unheld["entry_low"])
+        self.assertGreater(plan_unheld["target_1"], plan_unheld["entry_high"])
+
+        plan_held = indicators.compute_swing_plan(daily, "held")
+        self.assertIsNotNone(plan_held)
+        self.assertFalse(plan_held["breached_trailing"])
+        self.assertIn("續抱", plan_held["defense_status"])
+
+        # Sharp drop below trailing stop & MA60 triggers breached status
+        down_df = _make_ohlcv(150, 100, 150)
+        down_daily = indicators.calculate_daily_indicators(down_df)
+        plan_breached = indicators.compute_swing_plan(down_daily, "held")
+        self.assertIsNotNone(plan_breached)
+        self.assertTrue(plan_breached["breached_ma60"])
+        self.assertIn("跌破", plan_breached["defense_status"])
+
+    def test_market_analysis_trade_plan_is_admin_preview_gated_and_valid_flex(self):
+        daily = indicators.calculate_daily_indicators(_make_ohlcv(100, 140, 150))
+        sample = {
+            "symbol": "2330",
+            "market": "TW",
+            "as_of": "2026-12-23",
+            "source": "Yahoo Finance",
+            "generated_at": "2026-12-24T00:00:00+00:00",
+            "stale": False,
+            "technical": {"daily": daily, "weekly": {"trend": "bullish"}},
+            "fundamental": {"available": False, "is_etf": False, "missing_fields": []},
+            "chips": {"available": False, "reason": "無資料"},
+            "news": [],
+            "ai": {"text": "測試解讀"},
+            "score": {
+                "score": 72.0,
+                "signal": "偏多",
+                "data_completeness": 80.0,
+                "applicable_weight": 100.0,
+                "not_applicable_dimensions": [],
+                "dimensions": {
+                    "technical": (75.0, ["偏多"]),
+                    "fundamental": (None, ["缺失"]),
+                    "chips": (None, ["缺失"]),
+                    "market": (60.0, ["平盤"]),
+                    "news": (None, ["無新聞"]),
+                },
+            },
+        }
+        regular_out = format_market_analysis(sample, position="unheld", show_trade_plan=False)
+        admin_unheld = format_market_analysis(sample, position="unheld", show_trade_plan=True)
+        admin_held = format_market_analysis(sample, position="held", show_trade_plan=True)
+
+        self.assertNotIn("波段價位與風控參考", regular_out["text"])
+        self.assertIn("波段價位與風控參考", admin_unheld["text"])
+        self.assertIn("收盤初始止損", admin_unheld["text"])
+        self.assertIn("移動停利防守", admin_held["text"])
+
+        _assert_valid_flex_bubble(self, regular_out["bubble"])
+        _assert_valid_flex_bubble(self, admin_unheld["bubble"])
+        _assert_valid_flex_bubble(self, admin_held["bubble"])
+
+    def test_swing_scanner_separates_stocks_and_etfs_and_formats_valid_flex(self):
+        frames = {
+            "0050.TW": _make_ohlcv(80, 110, 150),
+            "0052.TW": _make_ohlcv(100, 145, 150),
+            "2330.TW": _make_ohlcv(1000, 1400, 150),
+            "2308.TW": _make_ohlcv(300, 480, 150),
+            "1301.TW": _make_ohlcv(100, 60, 150),  # Downtrend laggard must not be eligible
+        }
+        batch = pd.concat(frames, axis=1)
+        with patch("swing_scanner._download_universe", return_value=batch):
+            scan = swing_scanner.run_swing_scan(force_refresh=True)
+
+        self.assertTrue(scan["market_bull"])
+        stock_codes = [item["code"] for item in scan["top_stocks"]]
+        etf_codes = [item["code"] for item in scan["top_etfs"]]
+        self.assertIn("2308", stock_codes)
+        self.assertIn("2330", stock_codes)
+        self.assertNotIn("1301", stock_codes)
+        self.assertIn("0052", etf_codes)
+        self.assertNotIn("0052", stock_codes)
+
+        card = swing_scanner.format_swing_report(scan)
+        _assert_valid_flex_bubble(self, card["bubble"])
+        self.assertIn("強勢個股 Top-5", card["text"])
+        self.assertIn("強勢 ETF Top-3", card["text"])
+
+    def test_emergency_alert_triggers_on_sox_or_nvda_crash_and_dedupes_same_day(self):
+        fake_quotes = {
+            "SOX": {"symbol": "^SOX", "close": 4500.0, "change_pct": -5.2, "as_of": "2026-12-23"},
+            "NVDA": {"symbol": "NVDA", "close": 120.0, "change_pct": -7.4, "as_of": "2026-12-23"},
+            "TSM": {"symbol": "TSM", "close": 180.0, "change_pct": -6.5, "as_of": "2026-12-23"},
+            "VIX": {"symbol": "^VIX", "close": 28.5, "change_pct": 24.0, "as_of": "2026-12-23"},
+        }
+        with (
+            patch("emergency_alert._fetch_premarket_quotes", return_value=fake_quotes),
+            patch("emergency_alert._fetch_search_items", return_value=[]),
+        ):
+            first = emergency_alert.check_emergency(mode="premarket", respect_cooldown=True)
+            second = emergency_alert.check_emergency(mode="premarket", respect_cooldown=True)
+
+        self.assertTrue(first["triggered"])
+        self.assertEqual(first["level"], "yellow")
+        self.assertTrue(first["should_send"])
+        self.assertIn("開盤恐慌市價殺出", first["card"]["text"])
+        _assert_valid_flex_bubble(self, first["card"]["bubble"])
+        # Same-day cooldown suppresses duplicate notification
+        self.assertTrue(second["triggered"])
+        self.assertFalse(second["should_send"])
+
+    def test_emergency_alert_close_stop_triggers_red_on_systemic_or_leader_crash(self):
+        fake_scan = {
+            "as_of": "2026-12-24",
+            "market_bull": False,
+            "benchmark": {
+                "close": 180.0,
+                "ma60": 190.0,
+                "day_ret_pct": -3.6,
+                "days_below_ma60": 2,
+            },
+            "top_stocks": [
+                {
+                    "ticker": "2330.TW",
+                    "code": "2330",
+                    "name": "台積電",
+                    "is_etf": False,
+                    "close": 950.0,
+                    "ma20": 1020.0,
+                    "day_ret_pct": -6.8,
+                    "hard_breach_line": 980.0,
+                }
+            ],
+            "top_etfs": [],
+            "all_analyzed": {},
+        }
+        with patch("emergency_alert.run_swing_scan", return_value=fake_scan):
+            res = emergency_alert.check_emergency(mode="close_stop", respect_cooldown=False)
+
+        self.assertTrue(res["triggered"])
+        self.assertEqual(res["level"], "red")
+        self.assertTrue(res["should_send"])
+        self.assertIn("0050", res["card"]["text"])
+        self.assertIn("2330", res["card"]["text"])
+        _assert_valid_flex_bubble(self, res["card"]["bubble"])
+
+    def test_emergency_alert_stays_silent_when_all_clear_and_valid_flex(self):
+        calm_quotes = {
+            "SOX": {"symbol": "^SOX", "close": 5000.0, "change_pct": 0.4, "as_of": "2026-12-23"},
+            "NVDA": {"symbol": "NVDA", "close": 140.0, "change_pct": -0.8, "as_of": "2026-12-23"},
+        }
+        with (
+            patch("emergency_alert._fetch_premarket_quotes", return_value=calm_quotes),
+            patch("emergency_alert._fetch_search_items", return_value=[]),
+        ):
+            res = emergency_alert.check_emergency(mode="premarket", respect_cooldown=True)
+
+        self.assertFalse(res["triggered"])
+        self.assertEqual(res["level"], "ok")
+        self.assertFalse(res["should_send"])
+        _assert_valid_flex_bubble(self, res["card"]["bubble"])
+
+    def test_admin_commands_and_routes_enforce_strict_admin_access(self):
+        # Non-admin blocked from 波段選股 and 緊急檢查
+        text_swing, _ = bot.handle_command("波段選股", user_id="U99999999999999999999999")
+        text_emerg, _ = bot.handle_command("緊急檢查", user_id="U99999999999999999999999")
+        self.assertIn("管理員測試中", text_swing)
+        self.assertIn("管理員測試中", text_emerg)
+
+        # Admin menu exposes both buttons
+        _, admin_quick = bot.handle_command("管理員", user_id=bot.ADMIN_USER_ID)
+        labels = [item.action.label for item in admin_quick]
+        self.assertIn("波段選股", labels)
+        self.assertIn("緊急檢查", labels)
+
+        # HTTP cron routes reject unauthorized callers and stay silent on all-clear
+        client = bot.app.test_client()
+        with patch.object(bot, "CRON_SECRET", "unit-cron-secret"):
+            self.assertEqual(client.get("/push_swing").status_code, 403)
+            self.assertEqual(client.get("/check_emergency").status_code, 403)
+
+            all_clear = {
+                "triggered": False,
+                "should_send": False,
+                "level": "ok",
+                "mode": "premarket",
+                "triggers": [],
+                "card": {"bubble": {"type": "bubble"}, "alt": "ok", "text": "ok"},
+            }
+            with (
+                patch("emergency_alert.check_emergency", return_value=all_clear),
+                patch.object(bot, "_push_to_admin") as mock_push,
+            ):
+                resp = client.get(
+                    "/check_emergency?mode=premarket",
+                    headers={"X-Cron-Secret": "unit-cron-secret"},
+                )
+                self.assertEqual(resp.status_code, 200)
+                self.assertFalse(resp.get_json()["sent"])
+                mock_push.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
