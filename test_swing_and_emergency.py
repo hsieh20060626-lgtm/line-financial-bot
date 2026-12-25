@@ -339,7 +339,26 @@ class SwingAndEmergencyTests(unittest.TestCase):
         client = bot.app.test_client()
         with patch.object(bot, "CRON_SECRET", "unit-cron-secret"):
             self.assertEqual(client.get("/push_swing").status_code, 403)
+            self.assertEqual(client.get("/sync_swing").status_code, 403)
             self.assertEqual(client.get("/check_emergency").status_code, 403)
+
+            # /sync_swing skips on non-trading day without touching LINE push
+            with (
+                patch(
+                    "twse_calendar.check_twse_trading_day",
+                    return_value={"is_trading_day": False, "date": "2026-12-25", "reason": "台股休市（行憲紀念日）", "source": "builtin_2026_2027"},
+                ),
+                patch.object(bot, "_push_to_admin") as mock_push,
+            ):
+                resp_skip = client.get(
+                    "/sync_swing?mode=open",
+                    headers={"X-Cron-Secret": "unit-cron-secret"},
+                )
+                self.assertEqual(resp_skip.status_code, 200)
+                body_skip = resp_skip.get_json()
+                self.assertEqual(body_skip["status"], "skipped")
+                self.assertFalse(body_skip["sent"])
+                mock_push.assert_not_called()
 
             all_clear = {
                 "triggered": False,
