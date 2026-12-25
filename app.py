@@ -1860,10 +1860,11 @@ def handle_command(text, user_id=None):
             import swing_tracker
 
             scan = run_swing_scan()
+            frames = load_universe_frames()
             try:
-                swing_tracker.sync(scan, load_universe_frames())
+                _event_executor.submit(swing_tracker.sync, scan, frames)
             except Exception:
-                logger.warning("波段選股自動紀錄績效失敗（不影響選股回傳）", exc_info=True)
+                logger.warning("波段選股背景紀錄績效排程失敗（不影響選股回傳）", exc_info=True)
             return format_swing_report(scan), build_quick([
                 ("選股績效", "選股績效"),
                 ("緊急檢查", "緊急檢查"),

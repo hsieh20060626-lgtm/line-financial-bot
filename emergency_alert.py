@@ -178,10 +178,15 @@ def _classify_shock_news_with_gemini(headlines: list[dict[str, Any]]) -> dict[st
         parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
         raw = "".join(p.get("text", "") for p in parts).strip()
         parsed = json.loads(raw) if raw else {}
+        raw_sectors = parsed.get("affected_sectors")
+        if isinstance(raw_sectors, list):
+            sectors_text = "、".join(str(x).strip() for x in raw_sectors if str(x).strip())
+        else:
+            sectors_text = str(raw_sectors or "").strip()
         return {
             "is_major_shock": bool(parsed.get("is_major_shock") is True),
             "summary": str(parsed.get("summary") or "").strip(),
-            "affected_sectors": str(parsed.get("affected_sectors") or "").strip(),
+            "affected_sectors": sectors_text,
         }
     except Exception as exc:
         logger.warning("緊急新聞 Gemini 判斷失敗：%s", type(exc).__name__)

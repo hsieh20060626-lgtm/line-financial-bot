@@ -95,7 +95,7 @@ def _download_universe(tickers: list[str]) -> pd.DataFrame:
             auto_adjust=True,
             threads=True,
             progress=False,
-            timeout=15,
+            timeout=10,
         )
         if raw is None or raw.empty:
             set_cached(cache_key, pd.DataFrame(), ttl=60)
@@ -138,7 +138,7 @@ def _fetch_twse_daily_quotes(date_str: str) -> dict[str, dict[str, float]] | Non
             _TWSE_DAILY_URL,
             params={"date": date_str, "type": "ALLBUT0999", "response": "json"},
             headers={"User-Agent": "Mozilla/5.0"},
-            timeout=8,
+            timeout=5,
         )
         resp.raise_for_status()
         payload = resp.json()
@@ -181,6 +181,15 @@ def _index_days(df: pd.DataFrame | None) -> set[pd.Timestamp]:
     return set(idx.normalize())
 
 
+def _is_known_non_trading(day: pd.Timestamp) -> bool:
+    try:
+        from twse_calendar import check_twse_trading_day
+
+        return not check_twse_trading_day(day.date(), use_api=False)["is_trading_day"]
+    except Exception:
+        return day.weekday() >= 5
+
+
 def _repair_dates(frames: dict[str, pd.DataFrame], now: datetime | None = None) -> list[pd.Timestamp]:
     """Recent trading dates that at least one ticker is missing (newest first)."""
     now = now or datetime.now(TW_TZ)
@@ -188,13 +197,14 @@ def _repair_dates(frames: dict[str, pd.DataFrame], now: datetime | None = None) 
     for df in frames.values():
         if df is not None and not df.empty:
             recent.update(sorted(_index_days(df))[-10:])
-    # Yahoo may lag for every ticker: probe today's date after TWSE publishes (~14:30).
-    if now.weekday() < 5 and (now.hour, now.minute) >= (14, 30):
-        recent.add(pd.Timestamp(now.date()))
+    # Yahoo may lag for every ticker: probe today's date only if today is a trading day after ~14:30.
+    today_ts = pd.Timestamp(now.date())
+    if (now.hour, now.minute) >= (14, 30) and not _is_known_non_trading(today_ts):
+        recent.add(today_ts)
     if not recent:
         return []
     cutoff = max(recent) - pd.Timedelta(days=14)
-    candidates = sorted((d for d in recent if d >= cutoff), reverse=True)
+    candidates = sorted((d for d in recent if d >= cutoff and not _is_known_non_trading(d)), reverse=True)
     missing = []
     for day in candidates:
         if any(day not in _index_days(df) for df in frames.values()):
@@ -203,14 +213,26 @@ def _repair_dates(frames: dict[str, pd.DataFrame], now: datetime | None = None) 
 
 
 def _repair_with_twse(frames: dict[str, pd.DataFrame], now: datetime | None = None) -> dict[str, pd.DataFrame]:
-    """Fill bars Yahoo is missing using TWSE's official daily quotes (one request per date)."""
+    """Fill bars Yahoo is missing using TWSE's official daily quotes in parallel."""
     dates = _repair_dates(frames, now)
     if not dates:
         return frames
+    from concurrent.futures import ThreadPoolExecutor
+
+    quotes_by_day: dict[pd.Timestamp, dict[str, dict[str, float]] | None] = {}
+    with ThreadPoolExecutor(max_workers=min(4, len(dates))) as pool:
+        future_map = {pool.submit(_fetch_twse_daily_quotes, d.strftime("%Y%m%d")): d for d in dates}
+        for fut, day in future_map.items():
+            try:
+                quotes_by_day[day] = fut.result(timeout=7)
+            except Exception as exc:
+                logger.warning("證交所補齊並行查詢逾時 (%s)：%s", day.strftime("%m-%d"), type(exc).__name__)
+                quotes_by_day[day] = None
+
     repaired = dict(frames)
     filled = 0
     for day in dates:
-        quotes = _fetch_twse_daily_quotes(day.strftime("%Y%m%d"))
+        quotes = quotes_by_day.get(day)
         if not quotes:
             continue
         for ticker, df in list(repaired.items()):

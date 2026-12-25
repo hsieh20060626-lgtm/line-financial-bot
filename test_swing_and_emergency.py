@@ -173,6 +173,35 @@ class SwingAndEmergencyTests(unittest.TestCase):
         self.assertAlmostEqual(float(repaired["0050.TW"]["Close"].iloc[-1]), 101.5)
         self.assertLess(repaired["0052.TW"].index[-1].date(), missing_day.date())
 
+        # Known TWSE holiday (2026-12-25) after 14:30 must NOT be added to repair dates
+        holiday_now = swing_scanner.datetime(2026, 12, 25, 16, 0, tzinfo=swing_scanner.TW_TZ)
+        dates_on_holiday = swing_scanner._repair_dates({"0050.TW": full_stock}, now=holiday_now)
+        self.assertNotIn(pd.Timestamp("2026-12-25"), dates_on_holiday)
+
+    def test_gemini_shock_classifier_formats_list_affected_sectors_cleanly(self):
+        fake_resp = unittest.mock.MagicMock()
+        fake_resp.raise_for_status.return_value = None
+        fake_resp.json.return_value = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": '{"is_major_shock": true, "summary": "測試重大事件", "affected_sectors": ["半導體", "AI伺服器", "晶片供應鏈"]}'
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        with (
+            patch.dict(os.environ, {"GEMINI_API_KEY": "unit-test-key"}),
+            patch("emergency_alert.requests.post", return_value=fake_resp),
+        ):
+            verdict = emergency_alert._classify_shock_news_with_gemini([{"title": "測試標題"}])
+        self.assertTrue(verdict["is_major_shock"])
+        self.assertEqual(verdict["affected_sectors"], "半導體、AI伺服器、晶片供應鏈")
+
     def test_emergency_alert_triggers_on_sox_or_nvda_crash_and_dedupes_same_day(self):
         fake_quotes = {
             "SOX": {"symbol": "^SOX", "close": 4500.0, "change_pct": -5.2, "as_of": "2026-12-23"},
