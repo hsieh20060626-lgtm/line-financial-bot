@@ -49,6 +49,11 @@ SHOCK_NEWS_QUERIES = [
     '(美股 OR 費半 OR 半導體 禁令 OR 關稅) (暴跌 OR 崩盤 OR 熔斷 OR 重挫) when:1d',
 ]
 
+US_SHOCK_NEWS_QUERIES = [
+    '(site:reuters.com OR site:cnbc.com OR site:bloomberg.com) (Nvidia OR NVDA OR TSMC OR TSM OR semiconductor) (plunge OR crash OR ban OR tariff OR sanction OR selloff) when:1d',
+    '(site:reuters.com OR site:cnbc.com OR site:finance.yahoo.com) ("S&P 500" OR Nasdaq OR Fed OR tariff) (plunge OR crash OR "sell-off" OR halt OR emergency) when:1d',
+]
+
 _ALERT_LOCK = threading.Lock()
 _SENT_ALERTS: dict[str, float] = {}
 _YAHOO_CHART_HOSTS = ("query1.finance.yahoo.com", "query2.finance.yahoo.com")
@@ -149,10 +154,14 @@ def _classify_shock_news_with_gemini(headlines: list[dict[str, Any]]) -> dict[st
         return {"is_major_shock": False, "summary": "", "affected_sectors": ""}
 
     model = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite").strip()
-    titles_text = "\n".join(f"- {h['title']} ({h.get('published', '')})" for h in headlines[:6])
+    titles_text = "\n".join(
+        f"- [{h.get('source', '新聞')}] {h['title']} ({h.get('published', '')})"
+        for h in headlines[:8]
+    )
     prompt = (
-        "你是台股與美股風控助理。請判斷以下近 24 小時財經新聞標題是否構成「重大突發利空黑天鵝」"
-        "（例如黃仁勳／輝達／台積電重大利空、美國半導體禁令、重大關稅衝擊、美股熔斷暴跌）。"
+        "你是台股與美股風控助理。以下近 24 小時財經新聞標題可能為繁體中文（台灣媒體）或英文（美國主流媒體 Reuters/CNBC/Bloomberg/Yahoo Finance）。"
+        "請判斷是否構成「重大突發利空黑天鵝」"
+        "（例如黃仁勳／輝達／台積電重大利空、美國半導體禁令、重大關稅衝擊、Fed 緊急鷹派衝擊、美股熔斷暴跌）。"
         "一般日常漲跌、評論文章或單純嘴砲新聞不算重大衝擊。"
         "請只回傳 JSON object，欄位為："
         "is_major_shock（布林值）、summary（繁體中文 60 字內事件摘要）、affected_sectors（繁體中文受影響族群）。\n"
@@ -217,22 +226,40 @@ def _check_premarket_emergency() -> dict[str, Any]:
     if vix and (vix["close"] >= 32.0 or (vix["close"] >= 25.0 and vix["change_pct"] >= 20.0)):
         triggers.append(f"恐慌指數 VIX 飆升至 {vix['close']:.2f}（{vix['change_pct']:+.1f}%）")
 
-    # Fetch shock headlines (recent 24h) in parallel and filter via Gemini
-    headlines = []
-    seen = set()
-    with ThreadPoolExecutor(max_workers=len(SHOCK_NEWS_QUERIES)) as pool:
+    # Fetch TW + US English shock headlines (recent 24h) in parallel and interleave for Gemini
+    query_specs = [
+        (q, "緊急新聞雷達", "zh-TW") for q in SHOCK_NEWS_QUERIES
+    ] + [
+        (q, "美股即時新聞", "en-US") for q in US_SHOCK_NEWS_QUERIES
+    ]
+    tw_items: list[dict[str, Any]] = []
+    us_items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    with ThreadPoolExecutor(max_workers=len(query_specs)) as pool:
         futures = [
-            pool.submit(_fetch_search_items, query, "緊急新聞雷達", 3)
-            for query in SHOCK_NEWS_QUERIES
+            (lang, pool.submit(_fetch_search_items, query, label, 3, lang=lang))
+            for query, label, lang in query_specs
         ]
-        for fut in futures:
+        for lang, fut in futures:
             try:
                 for item in fut.result(timeout=8):
-                    if item["title"] not in seen:
-                        seen.add(item["title"])
-                        headlines.append(item)
+                    dedupe_key = str(item.get("title") or "").casefold().strip()
+                    if not dedupe_key or dedupe_key in seen:
+                        continue
+                    seen.add(dedupe_key)
+                    if lang == "en-US":
+                        us_items.append(item)
+                    else:
+                        tw_items.append(item)
             except Exception as exc:
-                logger.warning("緊急新聞 RSS 查詢失敗：%s", type(exc).__name__)
+                logger.warning("緊急新聞 RSS 查詢失敗 (%s)：%s", lang, type(exc).__name__)
+
+    headlines: list[dict[str, Any]] = []
+    for idx in range(max(len(tw_items), len(us_items))):
+        if idx < len(tw_items):
+            headlines.append(tw_items[idx])
+        if idx < len(us_items):
+            headlines.append(us_items[idx])
 
     news_verdict = {"is_major_shock": False, "summary": "", "affected_sectors": ""}
     if headlines:
@@ -245,7 +272,7 @@ def _check_premarket_emergency() -> dict[str, Any]:
         "triggered": bool(triggers),
         "triggers": triggers,
         "quotes": quotes,
-        "headlines": headlines[:3],
+        "headlines": headlines[:4],
         "news_verdict": news_verdict,
     }
 

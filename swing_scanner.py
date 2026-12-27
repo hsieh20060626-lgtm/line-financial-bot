@@ -1,7 +1,10 @@
 """Taiwan Stock + ETF medium-swing RS scanner (admin preview).
 
 Strategy parameters verified across a 10-year (2016-2026) 53-stock + 13-ETF backtest:
-- Market regime filter: 0050.TW Close > MA60.
+- Market regime filter (3-tier US+TW): 0050.TW Close > MA60 and S&P500 (^GSPC) > MA60.
+  * Green (雙多積極): both above MA60.
+  * Yellow (單多試單): exactly one above MA60 (half-size trial).
+  * Red (雙空觀望): both below MA60 (28.6% win rate in 2016-2026 backtest).
 - Composite relative strength: (0.5 * RET60 + 0.5 * RET120) / max(VOL20, floor).
 - Stocks Top-5 (attack) and ETFs Top-3 (low-tax defensive) are ranked separately so
   lower-volatility ETFs do not crowd out high-momentum equity leaders.
@@ -12,8 +15,10 @@ from __future__ import annotations
 
 import logging
 import math
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import quote
 
 import numpy as np
 import pandas as pd
@@ -381,6 +386,139 @@ def _analyze_frame(ticker: str, name: str, df: pd.DataFrame, is_etf: bool) -> di
     }
 
 
+_US_REGIME_TICKERS: dict[str, str] = {
+    "SP500": "^GSPC",
+    "NASDAQ": "^IXIC",
+    "SOX": "^SOX",
+    "TSM": "TSM",
+    "VIX": "^VIX",
+}
+_YAHOO_CHART_HOSTS = ("query1.finance.yahoo.com", "query2.finance.yahoo.com")
+_YAHOO_HEADERS = {"User-Agent": "Mozilla/5.0"}
+
+
+def _fetch_us_regime_item(label: str, symbol: str) -> tuple[str, dict[str, Any] | None]:
+    """Fetch 6-month daily closes for one US benchmark via Yahoo v8 chart API."""
+    encoded = quote(symbol, safe="")
+    last_exc: Exception | None = None
+    for host in _YAHOO_CHART_HOSTS:
+        try:
+            resp = requests.get(
+                f"https://{host}/v8/finance/chart/{encoded}",
+                params={"range": "6mo", "interval": "1d"},
+                headers=_YAHOO_HEADERS,
+                timeout=6,
+            )
+            resp.raise_for_status()
+            results = (resp.json().get("chart") or {}).get("result") or []
+            if not results:
+                continue
+            item = results[0]
+            tz_offset = int((item.get("meta") or {}).get("gmtoffset") or 0)
+            timestamps = item.get("timestamp") or []
+            raw_closes = ((item.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
+            valid = [
+                (ts, float(c))
+                for ts, c in zip(timestamps, raw_closes)
+                if c is not None and math.isfinite(float(c)) and float(c) > 0
+            ]
+            if len(valid) < 2:
+                continue
+            prev_c = valid[-2][1]
+            last_ts, last_c = valid[-1]
+            change_pct = (last_c / prev_c - 1.0) * 100.0 if prev_c > 0 else 0.0
+            closes = [c for _, c in valid]
+            ma60 = sum(closes[-60:]) / 60.0 if len(closes) >= 60 else None
+            as_of = datetime.fromtimestamp(last_ts + tz_offset, tz=timezone.utc).strftime("%Y-%m-%d")
+            return label, {
+                "symbol": symbol,
+                "close": round(last_c, 2),
+                "change_pct": round(change_pct, 2),
+                "ma60": round(ma60, 2) if ma60 is not None else None,
+                "above_ma60": bool(last_c > ma60) if ma60 is not None else None,
+                "as_of": as_of,
+            }
+        except Exception as exc:
+            last_exc = exc
+            continue
+    if last_exc is not None:
+        logger.warning("波段美股基準 %s 查詢失敗：%s", symbol, type(last_exc).__name__)
+    return label, None
+
+
+def fetch_us_regime_snapshot(force_refresh: bool = False) -> dict[str, dict[str, Any]]:
+    """Fetch latest US benchmarks in parallel (cached 30 min; fails open to {})."""
+    cache_key = ("swing_us_regime_snapshot",)
+    if not force_refresh:
+        found, cached = get_cached(cache_key, _SCAN_CACHE_TTL)
+        if found:
+            return cached
+    snapshot: dict[str, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=len(_US_REGIME_TICKERS)) as pool:
+        futures = [
+            pool.submit(_fetch_us_regime_item, label, sym)
+            for label, sym in _US_REGIME_TICKERS.items()
+        ]
+        for fut in futures:
+            try:
+                label, data = fut.result(timeout=10)
+                if data:
+                    snapshot[label] = data
+            except Exception as exc:
+                logger.warning("波段美股基準並行任務失敗：%s", type(exc).__name__)
+    set_cached(cache_key, snapshot, ttl=_SCAN_CACHE_TTL if snapshot else 60)
+    return snapshot
+
+
+def classify_regime(tw_bull: bool, us_market: dict[str, dict[str, Any]] | None) -> dict[str, Any]:
+    """Compute 3-tier US+TW regime (backtest-verified) and overnight open hint."""
+    us = us_market or {}
+    sp500 = us.get("SP500") or {}
+    sp_above = sp500.get("above_ma60")
+    us_as_of = sp500.get("as_of") or (us.get("SOX") or {}).get("as_of") or ""
+
+    if sp_above is None:
+        if tw_bull:
+            level, label = "green", "台股多頭可操作"
+            advice = "美股季線資料暫缺，僅依 0050 季線判斷：可依進場區間分批操作，以收盤防守價控管風險。"
+        else:
+            level, label = "red", "台股修正觀望"
+            advice = "美股季線資料暫缺，僅依 0050 季線判斷：低於季線建議空手／控管部位，下方強勢股先列觀察。"
+    elif tw_bull and sp_above:
+        level, label = "green", "雙多積極"
+        advice = "0050 與 S&P500 皆站穩季線：可依各股進場區間分批操作，以收盤防守價控管風險。"
+    elif (not tw_bull) and sp_above:
+        level, label = "yellow", "單多試單（台弱美強）"
+        advice = "10 年回測「台弱美強」仍具正期望值：建議半倉／小部位分批試單，嚴守收盤防守價。"
+    elif tw_bull and (not sp_above):
+        level, label = "yellow", "單多試單（台強美弱）"
+        advice = "美股暫處季線下、台股相對抗跌：建議半倉／小部位分批操作，留意美股波動。"
+    else:
+        level, label = "red", "雙空觀望"
+        advice = "10 年回測「雙空」勝率僅 28.6%：建議嚴格空手觀望，下方強勢股先列觀察。"
+
+    sox = us.get("SOX")
+    tsm = us.get("TSM")
+    overnight_hint = ""
+    if (sox and sox["change_pct"] <= -2.0) or (tsm and tsm["change_pct"] <= -3.0):
+        overnight_hint = "隔夜美股偏弱：開盤易開低，勿於 09:00 恐慌殺出；先撤追買單，觀察盤中／尾盤是否守住防守價。"
+    elif (sox and sox["change_pct"] >= 2.0) or (tsm and tsm["change_pct"] >= 3.0):
+        overnight_hint = "隔夜美股大漲：開盤易跳空開高，勿市價追高；建議等回測進場區間分批承接。"
+    elif sox and sox["change_pct"] > 0:
+        overnight_hint = "隔夜費半收紅（短線偏順風），依進場區間紀律操作即可。"
+    elif sox:
+        overnight_hint = "隔夜費半收黑（短線略逆風），留意開盤震盪、避免急追。"
+
+    return {
+        "level": level,
+        "label": label,
+        "advice": advice,
+        "sp500_above_ma60": sp_above,
+        "us_as_of": us_as_of,
+        "overnight_hint": overnight_hint,
+    }
+
+
 def run_swing_scan(force_refresh: bool = False) -> dict[str, Any]:
     """Run Taiwan 53-stock + 13-ETF composite-RS scan; cached 30 minutes."""
     cache_key = ("tw_swing_scan_result",)
@@ -431,6 +569,8 @@ def run_swing_scan(force_refresh: bool = False) -> dict[str, Any]:
     etf_items = [item for item in analyzed_etfs if not item["stale"]]
 
     market_bull = bool(bench["close"] > bench["ma60"])
+    us_market = fetch_us_regime_snapshot(force_refresh=force_refresh)
+    regime = classify_regime(market_bull, us_market)
     top_stocks = sorted(
         (item for item in stock_items if item["eligible"]),
         key=lambda x: -x["rs_score"],
@@ -454,6 +594,8 @@ def run_swing_scan(force_refresh: bool = False) -> dict[str, Any]:
         "loaded_etfs": len(analyzed_etfs),
         "stale_codes": stale_codes,
         "market_bull": market_bull,
+        "us_market": us_market,
+        "regime": regime,
         "benchmark": bench,
         "top_stocks": top_stocks,
         "top_etfs": top_etfs,
@@ -541,25 +683,52 @@ def _candidate_card(idx: int, item: dict[str, Any], is_etf: bool) -> dict:
     }
 
 
+def _us_quote_tile(label: str, value: str, color: str, sub: str = "") -> dict:
+    contents = [
+        _text(label, "xxs", "#6B7280", "bold", "none", "center"),
+        _text(value, "xs", color, "bold", "xs", "center"),
+    ]
+    if sub:
+        contents.append(_text(sub, "xxs", "#9CA3AF", "regular", "none", "center"))
+    return {
+        "type": "box",
+        "layout": "vertical",
+        "flex": 1,
+        "backgroundColor": "#F8FAFC",
+        "cornerRadius": "md",
+        "paddingAll": "sm",
+        "contents": contents,
+    }
+
+
 def format_swing_report(scan: dict[str, Any]) -> dict[str, Any]:
     """Format scan results into a clean, mobile-friendly LINE Flex Message card."""
     bench = scan["benchmark"]
     market_bull = bool(scan["market_bull"])
-    header_color = "#B03A2E" if market_bull else "#2C3E50"
-    regime_bg = "#EAFAF1" if market_bull else "#FDEDEC"
-    regime_color = "#1E8449" if market_bull else "#B03A2E"
-    regime_badge = (
-        f"🟢 大盤多頭可操作｜0050 收 {bench['close']:.2f}（季線 {bench['ma60']:.2f}）"
+    us_market = scan.get("us_market") or {}
+    regime = scan.get("regime") or classify_regime(market_bull, us_market)
+    level = regime["level"]
+
+    if level == "green":
+        header_color, regime_bg, regime_color, badge_icon = "#B03A2E", "#EAFAF1", "#1E8449", "🟢"
+    elif level == "yellow":
+        header_color, regime_bg, regime_color, badge_icon = "#B7770D", "#FEF9E7", "#9A7D0A", "🟡"
+    else:
+        header_color, regime_bg, regime_color, badge_icon = "#2C3E50", "#FDEDEC", "#B03A2E", "🔴"
+
+    sp500 = us_market.get("SP500")
+    sp_part = ""
+    if sp500 and sp500.get("ma60") is not None:
+        sp_part = f"｜S&P500 {sp500['close']:,.0f}（季線 {sp500['ma60']:,.0f}）"
+    tw_part = (
+        f"0050 收 {bench['close']:.2f}（季線 {bench['ma60']:.2f}）"
         if market_bull else
-        f"🔴 大盤修正觀望｜0050 收 {bench['close']:.2f}（低於季線 {bench['ma60']:.2f} 第 {bench['days_below_ma60']} 日）"
+        f"0050 收 {bench['close']:.2f}（低於季線 {bench['ma60']:.2f} 第 {bench['days_below_ma60']} 日）"
     )
+    regime_badge = f"{badge_icon} {regime['label']}｜{tw_part}{sp_part}"
     if bench.get("stale"):
         regime_badge += f"（0050 資料僅至 {bench['as_of']}）"
-    regime_advice = (
-        "站穩季線：可依各股進場區間分批操作，以收盤防守價控管風險。"
-        if market_bull else
-        "依 10 年回測紀律：大盤低於季線建議空手／控管部位，下方強勢股先列觀察。"
-    )
+    regime_advice = regime["advice"]
 
     body = [
         {
@@ -574,15 +743,62 @@ def format_swing_report(scan: dict[str, Any]) -> dict[str, Any]:
                 _text(regime_advice, "xs", "#4B5563", "regular", "xs"),
             ],
         },
-        _text("🔥 強勢個股 Top-5（攻擊型｜右欄為近60日漲跌）", "sm", "#1F2937", "bold", "lg"),
     ]
     plain = [
         f"📈 川投顧｜台股波段選股週報（{scan['as_of']}）",
         regime_badge,
         regime_advice,
-        "",
-        "🔥 強勢個股 Top-5（攻擊型）",
     ]
+
+    if us_market:
+        us_as_of = regime.get("us_as_of") or ""
+        us_title = f"🌎 美股收盤速報（資料日 {us_as_of}）" if us_as_of else "🌎 美股收盤速報"
+        body.append(_text(us_title, "xs", "#374151", "bold", "md"))
+        plain.append("")
+        plain.append(us_title)
+        tiles = []
+        plain_parts = []
+        for key in ("SP500", "NASDAQ", "SOX", "TSM", "VIX"):
+            item = us_market.get(key)
+            if not item:
+                continue
+            pct = item["change_pct"]
+            if key == "VIX":
+                val_str = f"{item['close']:.1f}"
+                c = "#C0392B" if item["close"] >= 25 else "#374151"
+                sub = f"{pct:+.1f}%"
+                plain_parts.append(f"VIX {val_str}({sub})")
+            else:
+                val_str = f"{pct:+.2f}%"
+                c = "#C0392B" if pct > 0 else ("#1E8449" if pct < 0 else "#6B7280")
+                sub = ("季線上" if item.get("above_ma60") else "季線下") if item.get("above_ma60") is not None else ""
+                plain_parts.append(f"{key} {val_str}" + (f"({sub})" if sub else ""))
+            tiles.append(_us_quote_tile(key, val_str, c, sub))
+        for start in range(0, len(tiles), 3):
+            body.append({
+                "type": "box",
+                "layout": "horizontal",
+                "spacing": "xs",
+                "margin": "xs",
+                "contents": tiles[start:start + 3],
+            })
+        if plain_parts:
+            plain.append("｜".join(plain_parts))
+        if regime.get("overnight_hint"):
+            hint = f"💡 {regime['overnight_hint']}"
+            body.append({
+                "type": "box",
+                "layout": "vertical",
+                "backgroundColor": "#EBF5FB",
+                "cornerRadius": "md",
+                "paddingAll": "sm",
+                "margin": "xs",
+                "contents": [_text(hint, "xs", "#1B4F72", "regular", "none")],
+            })
+            plain.append(hint)
+
+    body.append(_text("🔥 強勢個股 Top-5（攻擊型｜右欄為近60日漲跌）", "sm", "#1F2937", "bold", "lg"))
+    plain += ["", "🔥 強勢個股 Top-5（攻擊型）"]
 
     if scan["top_stocks"]:
         for idx, item in enumerate(scan["top_stocks"], start=1):
@@ -655,7 +871,7 @@ def format_swing_report(scan: dict[str, Any]) -> dict[str, Any]:
     footer_note = (
         f"掃描 {scan['loaded_stocks']} 檔台股＋{scan['loaded_etfs']} 檔 ETF｜更新 {scan['generated_at']}\n"
         f"{stale_note}"
-        "※ 停損以收盤價確認；漲到目標價後不急著全賣，改用「買進後最高收盤 −3.2×ATR」移動停利保護獲利。"
+        "※ 燈號：雙多積極、單多半倉試單、雙空觀望；停損以收盤價確認，達目標後改用「最高收盤 −3.2×ATR」移動停利。"
         "管理員測試版，非投資建議。"
     )
     body.append({"type": "separator", "margin": "lg", "color": "#E5E7EB"})
@@ -686,6 +902,6 @@ def format_swing_report(scan: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "bubble": bubble,
-        "alt": f"📈 台股波段選股週報（{scan['as_of']}）｜{'大盤多頭' if market_bull else '大盤觀望'}",
+        "alt": f"📈 台股波段選股週報（{scan['as_of']}）｜{regime['label']}",
         "text": "\n".join(plain)[:4900],
     }

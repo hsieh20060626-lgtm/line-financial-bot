@@ -38,11 +38,16 @@ TOTAL_LIMIT = 4  # 卡片最多顯示幾則
 CACHE_SECONDS = 600
 
 
-def _feed_url(query):
+def _feed_url(query, lang="zh-TW"):
+    locale = (
+        "&hl=en-US&gl=US&ceid=US:en"
+        if lang == "en-US"
+        else "&hl=zh-TW&gl=TW&ceid=TW:zh-Hant"
+    )
     return (
         "https://news.google.com/rss/search?q="
         + quote(query)
-        + "&hl=zh-TW&gl=TW&ceid=TW:zh-Hant"
+        + locale
     )
 
 
@@ -188,11 +193,11 @@ def news_recipients():
 # ==================================================
 # 個股新聞與國際總經新聞（AI 市場分析 v1）
 # ==================================================
-def _fetch_search_items(query, source_label, limit=5):
+def _fetch_search_items(query, source_label, limit=5, lang="zh-TW"):
     """Google News RSS 搜尋；保留發布時間、連結與來源標籤。"""
     from email.utils import parsedate_to_datetime
     try:
-        response = requests.get(_feed_url(query), timeout=12,
+        response = requests.get(_feed_url(query, lang=lang), timeout=12,
                                 headers={"User-Agent": "Mozilla/5.0"})
         response.raise_for_status()
         root = ET.fromstring(response.content)
