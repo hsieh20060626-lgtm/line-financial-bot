@@ -1,5 +1,12 @@
 name: Swing ML historical backtest
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'swing_ml.py'
+      - 'swing_scanner.py'
+      - 'run_swing_ml_backtest.py'
+      - '.github/workflows/swing-ml-backtest.yml'
   push:
     branches:
       - research/swing-ml-ranking
