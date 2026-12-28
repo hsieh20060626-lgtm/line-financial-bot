@@ -1,0 +1,34 @@
+name: Swing ML historical backtest
+on:
+  push:
+    branches:
+      - research/swing-ml-ranking
+    paths:
+      - 'swing_ml.py'
+      - 'swing_scanner.py'
+      - 'run_swing_ml_backtest.py'
+      - '.github/workflows/swing-ml-backtest.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  historical-backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - name: Install research dependencies
+        run: pip install numpy pandas yfinance ta requests
+      - name: Run historical walk-forward backtest
+        run: python run_swing_ml_backtest.py
+      - name: Upload backtest report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: swing-ml-historical-backtest
+          path: backtest-results/
+          if-no-files-found: warn
