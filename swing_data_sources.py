@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 import numpy as np
@@ -36,12 +37,12 @@ CHIP_FEATURE_NAMES = (
 
 def _request_dataset(session: requests.Session, dataset: str, ticker: str,
                      start_date: str, end_date: str, token: str | None,
-                     timeout: int = 30) -> pd.DataFrame:
+                     timeout: int = 15) -> pd.DataFrame:
     params = {"dataset": dataset, "data_id": ticker,
               "start_date": start_date, "end_date": end_date}
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     last_error: Exception | None = None
-    for attempt in range(3):
+    for attempt in range(2):
         try:
             response = session.get(API_URL, params=params, headers=headers, timeout=timeout)
             response.raise_for_status()
@@ -52,41 +53,69 @@ def _request_dataset(session: requests.Session, dataset: str, ticker: str,
             return pd.DataFrame(rows)
         except Exception as exc:  # retry transient network / rate-limit errors
             last_error = exc
-            if attempt < 2:
-                time.sleep(1.5 * (attempt + 1))
+            if attempt < 1:
+                time.sleep(0.75)
     raise RuntimeError(f"FinMind query failed: {dataset}/{ticker}: {last_error}")
 
 
 def download_chip_history(tickers: list[str], start_date: str, end_date: str,
-                          token: str | None = None, pause_seconds: float = 0.15
+                          token: str | None = None, pause_seconds: float = 0.15,
+                          max_workers: int = 4
                           ) -> tuple[dict[str, dict[str, pd.DataFrame]], dict[str, Any]]:
-    """Download three daily chip datasets per ticker; partial failures are recorded."""
+    """Download three daily chip datasets per ticker with bounded concurrency.
+
+    The scanner universe requests at most 198 calls (66 tickers x 3 datasets),
+    below FinMind's documented anonymous hourly quota. Each worker owns its
+    Session; bounded timeouts keep stalled requests from consuming the job limit.
+    """
     token = token or os.getenv("FINMIND_TOKEN")
     result: dict[str, dict[str, pd.DataFrame]] = {}
     errors: list[str] = []
     counts = {key: 0 for key in DATASETS}
-    with requests.Session() as session:
-        for ticker in tickers:
-            per_ticker: dict[str, pd.DataFrame] = {}
+
+    def fetch_one(ticker: str):
+        per_ticker: dict[str, pd.DataFrame] = {}
+        failures: list[str] = []
+        with requests.Session() as session:
             for key, dataset in DATASETS.items():
                 try:
-                    frame = _request_dataset(session, dataset, ticker, start_date, end_date, token)
-                    per_ticker[key] = frame
-                    counts[key] += len(frame)
+                    per_ticker[key] = _request_dataset(session, dataset, ticker, start_date, end_date, token)
                 except Exception as exc:
-                    errors.append(str(exc))
+                    failures.append(str(exc))
                     per_ticker[key] = pd.DataFrame()
                 time.sleep(pause_seconds)
-            result[ticker] = per_ticker
+        return ticker, per_ticker, failures
+
+    workers = max(1, min(int(max_workers), len(tickers) or 1))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(fetch_one, ticker): ticker for ticker in tickers}
+        for future in as_completed(futures):
+            ticker = futures[future]
+            try:
+                key, per_ticker, failures = future.result()
+            except Exception as exc:
+                key = ticker
+                per_ticker = {name: pd.DataFrame() for name in DATASETS}
+                failures = [str(exc)]
+            result[key] = per_ticker
+            errors.extend(failures)
+            for dataset_key, frame in per_ticker.items():
+                counts[dataset_key] += len(frame)
+            if len(result) % 10 == 0 or len(result) == len(tickers):
+                print(f"FinMind progress: {len(result)}/{len(tickers)} tickers", flush=True)
+
+    result = {ticker: result[ticker] for ticker in tickers if ticker in result}
     meta = {
         "provider": "FinMind v4",
         "token_configured": bool(token),
         "requested_tickers": len(tickers),
+        "completed_tickers": len(result),
+        "worker_count": workers,
         "rows_by_dataset": counts,
         "failed_queries": len(errors),
         "errors_sample": errors[:20],
         "note": "FinMind anonymous quota is documented as 300 requests/hour; registered token 600/hour. "
-                "This run makes up to three requests per ticker.",
+                "This run makes up to three requests per ticker, with four bounded workers by default.",
     }
     return result, meta
 
