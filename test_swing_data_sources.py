@@ -39,8 +39,8 @@ def test_chip_features_are_lagged_one_trading_session():
     assert result.iloc[1]["institutional_available"] == 1
     # A positive foreign net-buy signal from day 0 is never visible on day 0.
     assert np.isnan(result.iloc[0]["foreign_net_buy_5d_to_volume"])
-    assert result.iloc[5]["foreign_net_buy_5d_to_volume"] > 0
-    assert result.iloc[5]["margin_balance_change_5d_pct"] > 0
+    assert result.iloc[10]["foreign_net_buy_5d_to_volume"] > 0
+    assert result.iloc[6]["margin_balance_change_5d_pct"] > 0
 
 
 def test_missing_chip_sources_are_not_fabricated_as_available():
