@@ -1,14 +1,5 @@
 name: Swing ML second-round historical backtest
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - 'swing_ml.py'
-      - 'swing_scanner.py'
-      - 'run_swing_ml_backtest_v2.py'
-      - 'swing_data_sources.py'
-      - 'test_swing_data_sources.py'
-      - '.github/workflows/swing-ml-backtest-v2.yml'
   push:
     branches:
       - research/swing-ml-ranking
@@ -22,6 +13,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: swing-ml-backtest-v2
+  cancel-in-progress: false
 jobs:
   historical-backtest:
     runs-on: ubuntu-latest
