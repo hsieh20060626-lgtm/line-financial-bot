@@ -156,4 +156,9 @@ def build_chip_features(price_frame: pd.DataFrame,
         if col not in out:
             out[col] = np.nan
         out[col] = out[col].shift(1)
+
+    # A missing prior-session observation means the source was not yet available,
+    # not an unknown availability state. Keep numeric feature values as NaN.
+    for col in ("institutional_available", "margin_available", "short_balance_available"):
+        out[col] = out[col].fillna(0.0)
     return out.loc[:, CHIP_FEATURE_NAMES]
