@@ -6,6 +6,8 @@ on:
       - 'swing_ml.py'
       - 'swing_scanner.py'
       - 'run_swing_ml_backtest_v2.py'
+      - 'swing_data_sources.py'
+      - 'test_swing_data_sources.py'
       - '.github/workflows/swing-ml-backtest-v2.yml'
   push:
     branches:
