@@ -96,7 +96,7 @@ def _date_frame(frame: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame()
     out = frame.copy()
     out["date"] = pd.to_datetime(out["date"], errors="coerce").dt.normalize()
-    return out.dropna(subset=["date"]).sort_values("date").drop_duplicates("date", keep="last").set_index("date")
+    return out.dropna(subset=["date"]).sort_values("date").set_index("date")
 
 
 def build_chip_features(price_frame: pd.DataFrame,
@@ -128,7 +128,7 @@ def build_chip_features(price_frame: pd.DataFrame,
 
     margin = _date_frame(datasets.get("margin", pd.DataFrame()))
     if not margin.empty and "MarginPurchaseTodayBalance" in margin.columns:
-        balance = pd.to_numeric(margin["MarginPurchaseTodayBalance"], errors="coerce").reindex(index)
+        balance = pd.to_numeric(margin["MarginPurchaseTodayBalance"], errors="coerce").groupby(level=0).last().reindex(index)
         out["margin_balance_change_5d_pct"] = balance.pct_change(5)
         out["margin_available"] = out.index.isin(margin.index).astype(float)
     else:
@@ -137,11 +137,11 @@ def build_chip_features(price_frame: pd.DataFrame,
 
     short = _date_frame(datasets.get("short_balance", pd.DataFrame()))
     if not short.empty and "MarginShortSalesCurrentDayBalance" in short.columns:
-        balance = pd.to_numeric(short["MarginShortSalesCurrentDayBalance"], errors="coerce").reindex(index)
+        balance = pd.to_numeric(short["MarginShortSalesCurrentDayBalance"], errors="coerce").groupby(level=0).last().reindex(index)
         out["short_balance_change_5d_pct"] = balance.pct_change(5)
         out["short_balance_available"] = out.index.isin(short.index).astype(float)
         if "SBLShortSalesCurrentDayBalance" in short.columns:
-            sbl = pd.to_numeric(short["SBLShortSalesCurrentDayBalance"], errors="coerce").reindex(index)
+            sbl = pd.to_numeric(short["SBLShortSalesCurrentDayBalance"], errors="coerce").groupby(level=0).last().reindex(index)
             out["sbl_balance_change_5d_pct"] = sbl.pct_change(5)
         else:
             out["sbl_balance_change_5d_pct"] = np.nan
