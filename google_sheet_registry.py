@@ -70,7 +70,7 @@ def _log_apps_script_http_error(action, response):
     secret = os.getenv("GOOGLE_SHEET_API_SECRET", "").strip()
     if secret:
         body = body.replace(secret, "[REDACTED]")
-    body = re.sub(r"\\bU[A-Za-z0-9]{9,}\\b", "[LINE_UID]", body)
+    body = re.sub(r"\bU[A-Za-z0-9]{9,}\b", "[LINE_UID]", body)
     logger.error(
         "Google Apps Script HTTP 失敗 action=%s status=%s host=%s content_type=%s retry_after=%s body=%s",
         action, status, response_host, content_type or "unknown",
