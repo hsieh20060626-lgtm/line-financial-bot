@@ -30,7 +30,13 @@ jobs:
           cache: pip
       - name: Install research dependencies
         run: pip install numpy pandas yfinance ta requests
+      - name: Run unit tests
+        run: |
+          pip install pytest
+          pytest -q test_swing_data_sources.py test_swing_ml.py
       - name: Run second-round historical backtest
+        env:
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
         run: python run_swing_ml_backtest_v2.py
       - name: Upload second-round report
         if: always()
