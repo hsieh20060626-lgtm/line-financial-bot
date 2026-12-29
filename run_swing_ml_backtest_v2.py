@@ -13,6 +13,7 @@ import pandas as pd
 import yfinance as yf
 
 import swing_ml
+from swing_data_sources import CHIP_FEATURE_NAMES, build_chip_features, download_chip_history
 from swing_scanner import TW_STOCK_NAMES, TW_ETF_NAMES, _extract_ticker_frame
 
 OUT = Path("backtest-results-v2")
@@ -63,7 +64,16 @@ def baseline_score(sample, vol_floor):
     return (0.5 * float(f[2]) + 0.5 * float(f[3])) / annual_vol
 
 
-def run_one(frames, regime, horizon, top_n, vol_floor, cost, seed):
+def run_one(frames, regime, horizon, top_n, vol_floor, cost, seed, chip_features):
+    def augmented(sample):
+        base = sample["features"]
+        frame = chip_features.get(sample["ticker"])
+        if frame is None or sample["date"] not in frame.index:
+            extra = np.zeros(len(CHIP_FEATURE_NAMES), dtype=float)
+        else:
+            row = frame.loc[sample["date"], list(CHIP_FEATURE_NAMES)]
+            extra = np.nan_to_num(row.to_numpy(dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
+        return np.concatenate([base, extra])
     samples, by_date = swing_ml._prepare_samples(frames, horizon)
     days = sorted(d for d in by_date if d >= pd.Timestamp(EVALUATION_START))[-MAX_EVAL_DAYS:]
     ml_returns, base_returns = [], []
@@ -79,9 +89,9 @@ def run_one(frames, regime, horizon, top_n, vol_floor, cost, seed):
         train = [s for s in samples if s["label_end_date"] < day]
         if len(train) < 500 or len(candidates) < top_n:
             continue
-        train_x = np.vstack([s["features"] for s in train])
+        train_x = np.vstack([augmented(s) for s in train])
         train_y = np.asarray([s["forward_return"] for s in train], dtype=float)
-        test_x = np.vstack([s["features"] for s in candidates])
+        test_x = np.vstack([augmented(s) for s in candidates])
 
         # Ridge is deterministic; seed-specific bootstrap rows test training stability.
         if seed != 42:
@@ -127,6 +137,14 @@ def run_one(frames, regime, horizon, top_n, vol_floor, cost, seed):
 
 def run_group(name, tickers, top_n, regime):
     frames = download_frames(tickers)
+    chip_raw, chip_meta = download_chip_history(
+        list(frames), start_date="2016-01-01",
+        end_date=datetime.now(timezone.utc).date().isoformat(),
+    ) if frames else ({}, {"provider": "FinMind v4", "requested_tickers": 0})
+    chip_features = {
+        ticker: build_chip_features(frame, chip_raw.get(ticker, {}))
+        for ticker, frame in frames.items()
+    }
     is_etf = name == "etfs"
     floor = 0.12 if is_etf else 0.15
     cost = ROUND_TRIP_COST[name]
@@ -137,10 +155,11 @@ def run_group(name, tickers, top_n, regime):
         "date_end": max((str(f.index.max().date()) for f in frames.values()), default=None),
         "baseline_volatility_floor": floor,
         "estimated_round_trip_cost_pct": cost * 100,
+        "chip_data": chip_meta,
         "horizons": {},
     }
     for horizon in (5, 20):
-        runs = [run_one(frames, regime, horizon, min(top_n, len(frames)), floor, cost, seed)
+        runs = [run_one(frames, regime, horizon, min(top_n, len(frames)), floor, cost, seed, chip_features)
                 for seed in SEEDS] if frames else []
         valid = [r for r in runs if r.get("status") == "ok"]
         if valid:
@@ -163,12 +182,12 @@ def main():
     etfs = run_group("etfs", list(TW_ETF_NAMES), 3, regime)
     report = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-        "method": "walk-forward Ridge regression; matured labels only; 0050 close > MA60 gate; top-N; 5 bootstrap seeds",
+        "method": "walk-forward Ridge regression; matured labels only; 0050 close > MA60 gate; top-N; 5 bootstrap seeds; FinMind lagged institutional/margin/short-balance features",
         "ntu_research_adaptations": [
             "Strict chronological walk-forward; training-only fitting; no future label before prediction date.",
             "Relative volume, momentum, volatility, moving-average distance, ATR, RSI and intraday/range features reused from the first-round feature set.",
             "Separate model groups and consistent date folds; five seed runs with bootstrap resampling to assess training-sample sensitivity.",
-            "NTU-style institutional t-2 and global-market features are not fabricated: historical institutional ownership/net-buy data are not in this Yahoo OHLCV dataset."
+            "NTU-inspired institutional, margin and short-balance features are fetched from FinMind and lagged by one trading session; global-market features are not yet included."
         ],
         "evaluation_window": f"{EVALUATION_START} onward; at most {MAX_EVAL_DAYS} dates",
         "cost_assumptions": "Stocks 0.585% round-trip; ETFs 0.385% round-trip, approximating 0.1425% fee per side plus sell-side tax. No broker discount.",
@@ -178,6 +197,8 @@ def main():
             "Current scanner universe creates survivorship bias; Yahoo adjusted history may be incomplete.",
             "0050 regime is applied using same-day close, so execution is assumed no earlier than the next session.",
             "Five seeds use bootstrap resampling of training rows; they are sensitivity checks, not independent market regimes.",
+            "FinMind historical values may be revised after initial publication; one-session lag reduces same-day publication risk but cannot eliminate later data revisions.",
+            "Missing chip observations are represented as neutral zero values plus source-availability flags; coverage must be inspected before interpreting model weights.",
             "NTU project predicts intraday direction; this project predicts 5/20-session returns, so its reported score is not directly comparable."
         ],
         "stocks": stocks, "etfs": etfs,
