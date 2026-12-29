@@ -51,6 +51,32 @@ def _api_payload(data):
     return {**data, "apiSecret": secret}
 
 
+
+def _log_apps_script_http_error(action, response):
+    """Log sanitized HTTP metadata to diagnose Apps Script failures."""
+    status = getattr(response, "status_code", None)
+    headers = getattr(response, "headers", {}) or {}
+    content_type = str(headers.get("Content-Type", ""))[:80]
+    retry_after = str(headers.get("Retry-After", ""))[:40]
+    response_url = str(getattr(response, "url", "") or "")
+    try:
+        from urllib.parse import urlsplit
+        response_host = urlsplit(response_url).hostname or "unknown"
+    except Exception:
+        response_host = "unknown"
+
+    body = " ".join(str(getattr(response, "text", "") or "").split())[:400]
+    import re
+    secret = os.getenv("GOOGLE_SHEET_API_SECRET", "").strip()
+    if secret:
+        body = body.replace(secret, "[REDACTED]")
+    body = re.sub(r"\bU[A-Za-z0-9]{9,}\b", "[LINE_UID]", body)
+    logger.error(
+        "Google Apps Script HTTP 失敗 action=%s status=%s host=%s content_type=%s retry_after=%s body=%s",
+        action, status, response_host, content_type or "unknown",
+        retry_after or "none", body or "[empty]",
+    )
+
 def register_customer(user_id, session=None):
     """Register/update a LINE user with bounded retries; failures stay non-fatal."""
     if not isinstance(user_id, str) or not user_id.strip():
@@ -197,22 +223,59 @@ def _valid_customer_ids(values):
 
 
 def list_customers(session=None):
-    """Return active and blocked LINE customer IDs for administrator management."""
+    """Return active and blocked LINE customer IDs; retry transient failures only."""
     client = session or requests
     try:
-        response = client.post(_endpoint(), json=_api_payload({"action": "list_customers"}), timeout=8)
-        response.raise_for_status()
-        payload = response.json()
-    except (requests.RequestException, RuntimeError, ValueError) as exc:
+        endpoint = _endpoint()
+        payload_data = _api_payload({"action": "list_customers"})
+    except RuntimeError as exc:
+        logger.error("客戶名單讀取設定錯誤：%s", type(exc).__name__)
         raise RuntimeError(f"客戶名單讀取失敗：{type(exc).__name__}") from None
-    if (not isinstance(payload, dict) or payload.get("status") != "success"
-            or not isinstance(payload.get("customers"), list)
-            or not isinstance(payload.get("blockedCustomers"), list)):
-        raise RuntimeError("客戶管理服務回傳格式錯誤")
-    return {
-        "customers": _valid_customer_ids(payload["customers"]),
-        "blocked_customers": _valid_customer_ids(payload["blockedCustomers"]),
-    }
+
+    max_attempts = 3
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response = client.post(endpoint, json=payload_data, timeout=8)
+            response.raise_for_status()
+            payload = response.json()
+            if not isinstance(payload, dict) or payload.get("status") != "success":
+                message = str(payload.get("message", "unknown"))[:240] if isinstance(payload, dict) else "invalid JSON shape"
+                logger.error("Google Apps Script 客戶名單 API 回傳錯誤 action=list_customers message=%s", message)
+                raise RuntimeError("客戶管理服務回傳錯誤")
+            if (not isinstance(payload.get("customers"), list)
+                    or not isinstance(payload.get("blockedCustomers"), list)):
+                logger.error("Google Apps Script 客戶名單 API 欄位格式錯誤")
+                raise RuntimeError("客戶管理服務回傳格式錯誤")
+            return {
+                "customers": _valid_customer_ids(payload["customers"]),
+                "blocked_customers": _valid_customer_ids(payload["blockedCustomers"]),
+            }
+        except requests.HTTPError as exc:
+            response = getattr(exc, "response", None)
+            _log_apps_script_http_error("list_customers", response)
+            status = getattr(response, "status_code", None)
+            retryable = status == 429 or (status is not None and status >= 500)
+            error_type = type(exc).__name__
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            retryable = True
+            error_type = type(exc).__name__
+            logger.warning("Google Apps Script 客戶名單連線失敗 action=list_customers attempt=%d/%d error=%s",
+                           attempt, max_attempts, error_type)
+        except requests.RequestException as exc:
+            retryable = False
+            error_type = type(exc).__name__
+            logger.error("Google Apps Script 客戶名單請求失敗 action=list_customers error=%s", error_type)
+        except (RuntimeError, ValueError) as exc:
+            raise RuntimeError(f"客戶名單讀取失敗：{str(exc)[:120]}") from None
+
+        if not retryable or attempt >= max_attempts:
+            raise RuntimeError(f"客戶名單讀取失敗：{error_type}") from None
+        delay = attempt
+        logger.warning("Google Apps Script 客戶名單暫時性錯誤，%d 秒後重試（%d/%d）",
+                       delay, attempt + 1, max_attempts)
+        time.sleep(delay)
+
+    raise RuntimeError("客戶名單讀取失敗：重試次數已用盡")
 
 
 def is_customer_blocked(user_id, session=None):
