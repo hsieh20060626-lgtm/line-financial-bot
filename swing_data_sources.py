@@ -120,7 +120,7 @@ def build_chip_features(price_frame: pd.DataFrame,
         ):
             daily = inst[inst["name"].isin(names)].groupby(level=0)["net"].sum()
             out[col] = daily.reindex(index).rolling(5, min_periods=3).sum() / avg_volume
-        out["institutional_available"] = 1.0
+        out["institutional_available"] = out.index.isin(inst.index).astype(float)
     else:
         for col in CHIP_FEATURE_NAMES[:3]:
             out[col] = np.nan
@@ -130,7 +130,7 @@ def build_chip_features(price_frame: pd.DataFrame,
     if not margin.empty and "MarginPurchaseTodayBalance" in margin.columns:
         balance = pd.to_numeric(margin["MarginPurchaseTodayBalance"], errors="coerce").reindex(index)
         out["margin_balance_change_5d_pct"] = balance.pct_change(5)
-        out["margin_available"] = 1.0
+        out["margin_available"] = out.index.isin(margin.index).astype(float)
     else:
         out["margin_balance_change_5d_pct"] = np.nan
         out["margin_available"] = 0.0
@@ -139,7 +139,7 @@ def build_chip_features(price_frame: pd.DataFrame,
     if not short.empty and "MarginShortSalesCurrentDayBalance" in short.columns:
         balance = pd.to_numeric(short["MarginShortSalesCurrentDayBalance"], errors="coerce").reindex(index)
         out["short_balance_change_5d_pct"] = balance.pct_change(5)
-        out["short_balance_available"] = 1.0
+        out["short_balance_available"] = out.index.isin(short.index).astype(float)
         if "SBLShortSalesCurrentDayBalance" in short.columns:
             sbl = pd.to_numeric(short["SBLShortSalesCurrentDayBalance"], errors="coerce").reindex(index)
             out["sbl_balance_change_5d_pct"] = sbl.pct_change(5)
