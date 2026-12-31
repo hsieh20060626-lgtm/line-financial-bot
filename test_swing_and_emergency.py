@@ -129,6 +129,7 @@ class SwingAndEmergencyTests(unittest.TestCase):
         with (
             patch("swing_scanner._download_universe", return_value=batch),
             patch("swing_scanner._fetch_twse_daily_quotes", return_value={}),
+            patch("swing_scanner.fetch_us_regime_snapshot", return_value={}),
         ):
             scan = swing_scanner.run_swing_scan(force_refresh=True)
 
@@ -408,6 +409,105 @@ class SwingAndEmergencyTests(unittest.TestCase):
                 self.assertEqual(resp.status_code, 200)
                 self.assertFalse(resp.get_json()["sent"])
                 mock_push.assert_not_called()
+
+
+    def test_us_tw_three_tier_regime_and_swing_card_snapshot(self):
+        us_bull = {
+            "SP500": {"symbol": "^GSPC", "close": 6100.0, "change_pct": 0.8, "ma60": 5950.0, "above_ma60": True, "as_of": "2026-12-24"},
+            "NASDAQ": {"symbol": "^IXIC", "close": 20100.0, "change_pct": 1.2, "ma60": 19500.0, "above_ma60": True, "as_of": "2026-12-24"},
+            "SOX": {"symbol": "^SOX", "close": 5200.0, "change_pct": 2.6, "ma60": 5000.0, "above_ma60": True, "as_of": "2026-12-24"},
+            "TSM": {"symbol": "TSM", "close": 205.0, "change_pct": 3.1, "ma60": 195.0, "above_ma60": True, "as_of": "2026-12-24"},
+            "VIX": {"symbol": "^VIX", "close": 14.5, "change_pct": -5.0, "ma60": 16.0, "above_ma60": False, "as_of": "2026-12-24"},
+        }
+        us_bear_sox_down = {
+            "SP500": {"symbol": "^GSPC", "close": 5600.0, "change_pct": -1.4, "ma60": 5900.0, "above_ma60": False, "as_of": "2026-12-24"},
+            "SOX": {"symbol": "^SOX", "close": 4600.0, "change_pct": -2.8, "ma60": 4900.0, "above_ma60": False, "as_of": "2026-12-24"},
+        }
+
+        green = swing_scanner.classify_regime(True, us_bull)
+        self.assertEqual(green["level"], "green")
+        self.assertIn("雙多", green["label"])
+        self.assertIn("勿市價追高", green["overnight_hint"])
+
+        yellow_tw_weak = swing_scanner.classify_regime(False, us_bull)
+        self.assertEqual(yellow_tw_weak["level"], "yellow")
+        self.assertIn("台弱美強", yellow_tw_weak["label"])
+
+        yellow_us_weak = swing_scanner.classify_regime(True, us_bear_sox_down)
+        self.assertEqual(yellow_us_weak["level"], "yellow")
+        self.assertIn("台強美弱", yellow_us_weak["label"])
+        self.assertIn("恐慌殺出", yellow_us_weak["overnight_hint"])
+
+        red = swing_scanner.classify_regime(False, us_bear_sox_down)
+        self.assertEqual(red["level"], "red")
+        self.assertIn("雙空", red["label"])
+
+        fallback_bull = swing_scanner.classify_regime(True, {})
+        self.assertEqual(fallback_bull["level"], "green")
+        fallback_bear = swing_scanner.classify_regime(False, {})
+        self.assertEqual(fallback_bear["level"], "red")
+
+        fake_scan = {
+            "as_of": "2026-12-24",
+            "generated_at": "2026-12-25 08:00",
+            "loaded_stocks": 53,
+            "loaded_etfs": 13,
+            "stale_codes": [],
+            "market_bull": False,
+            "us_market": us_bull,
+            "regime": yellow_tw_weak,
+            "benchmark": {"close": 100.0, "ma60": 105.0, "days_below_ma60": 3, "as_of": "2026-12-24", "stale": False},
+            "top_stocks": [],
+            "top_etfs": [],
+            "weak_alerts": [],
+            "all_analyzed": {},
+        }
+        card = swing_scanner.format_swing_report(fake_scan)
+        _assert_valid_flex_bubble(self, card["bubble"])
+        self.assertIn("台弱美強", card["text"])
+        self.assertIn("美股收盤速報", card["text"])
+        self.assertIn("2026-12-24", card["text"])
+        self.assertIn("勿市價追高", card["text"])
+        self.assertIn("台弱美強", card["alt"])
+
+    def test_emergency_news_radar_interleaves_tw_and_us_english_sources(self):
+        import news
+
+        self.assertIn("hl=en-US&gl=US&ceid=US:en", news._feed_url("Nvidia ban", lang="en-US"))
+        self.assertIn("hl=zh-TW&gl=TW&ceid=TW:zh-Hant", news._feed_url("台積電"))
+
+        seen_langs = []
+
+        def fake_fetch(query, source_label, limit=5, lang="zh-TW"):
+            seen_langs.append(lang)
+            if lang == "en-US":
+                return [
+                    {"title": "US chip ban fears hit Nvidia", "published": "2026-12-26 20:00", "source": source_label},
+                ]
+            return [
+                {"title": "輝達面臨新規利空", "published": "2026-12-26 21:00", "source": source_label},
+            ]
+
+        captured_headlines = []
+
+        def fake_classify(headlines):
+            captured_headlines.extend(headlines)
+            return {"is_major_shock": True, "summary": "美國半導體新規衝擊輝達", "affected_sectors": "半導體"}
+
+        with (
+            patch("emergency_alert._fetch_premarket_quotes", return_value={}),
+            patch("emergency_alert._fetch_search_items", side_effect=fake_fetch),
+            patch("emergency_alert._classify_shock_news_with_gemini", side_effect=fake_classify),
+        ):
+            res = emergency_alert.check_emergency(mode="premarket", respect_cooldown=False)
+
+        self.assertIn("zh-TW", seen_langs)
+        self.assertIn("en-US", seen_langs)
+        # Deduplicated + interleaved: TW first, then US English
+        self.assertEqual([h["title"] for h in captured_headlines], ["輝達面臨新規利空", "US chip ban fears hit Nvidia"])
+        self.assertTrue(res["triggered"])
+        self.assertEqual(res["level"], "yellow")
+        self.assertIn("美國半導體新規衝擊輝達", res["card"]["text"])
 
 
 if __name__ == "__main__":
