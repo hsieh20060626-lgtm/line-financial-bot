@@ -1,0 +1,45 @@
+name: Swing ML second-round historical backtest
+on:
+  push:
+    branches:
+      - research/swing-ml-ranking
+    paths:
+      - 'swing_ml.py'
+      - 'swing_scanner.py'
+      - 'run_swing_ml_backtest_v2.py'
+      - 'swing_data_sources.py'
+      - 'test_swing_data_sources.py'
+      - '.github/workflows/swing-ml-backtest-v2.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: swing-ml-backtest-v2
+  cancel-in-progress: false
+jobs:
+  historical-backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - name: Install research dependencies
+        run: pip install numpy pandas yfinance ta requests
+      - name: Run unit tests
+        run: |
+          pip install pytest
+          pytest -q test_swing_data_sources.py test_swing_ml.py
+      - name: Run second-round historical backtest
+        env:
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
+        run: python run_swing_ml_backtest_v2.py
+      - name: Upload second-round report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: swing-ml-second-round-backtest
+          path: backtest-results-v2/
+          if-no-files-found: warn
